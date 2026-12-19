@@ -1,0 +1,414 @@
+package com.phonemirror.app.control
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.accessibilityservice.InputMethod
+import android.content.ComponentName
+import android.content.Context
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inputmethod.EditorInfo
+import androidx.annotation.RequiresApi
+import com.phonemirror.app.capture.DisplaySize
+import com.phonemirror.app.net.Protocol
+import com.phonemirror.app.util.AppLog
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
+
+/**
+ * 把 Mac 上的鼠标和键盘变成手机上的手势。
+ * 功能：点击、滑动、返回、主页、最近任务、锁屏，以及往输入框里打字。
+ * 注意：用户必须在系统设置里亲手打开这个服务。没打开时只能看画面，不能点。
+ */
+class MirrorAccessibilityService : AccessibilityService() {
+    @Volatile
+    private var alive = false
+    private var dimView: View? = null
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        alive = true
+        instance = this
+        AppLog.info("------------- 辅助功能已连接 -------------")
+        onAvailabilityChanged?.invoke()
+    }
+
+    override fun onDestroy() {
+        alive = false
+        applyDim(false)
+        if (instance === this) instance = null
+        AppLog.info("------------- 辅助功能已断开 -------------")
+        onAvailabilityChanged?.invoke()
+        super.onDestroy()
+    }
+
+    /**
+     * 把手机屏幕压到最暗并保持不熄屏，或者恢复原样。
+     * 做法是放一个 1 像素、看不见、点不到的小窗口，由它告诉系统「亮度最低、别熄屏」。
+     * 参数 on 为 true 是变暗。只在主线程调用。
+     * 注意：屏幕只是变暗，没有锁。锁屏之后系统会停掉录屏。
+     */
+    private fun applyDim(on: Boolean) {
+        val manager = getSystemService(WINDOW_SERVICE) as WindowManager
+        val current = dimView
+        try {
+            if (on && current == null) {
+                val params = WindowManager.LayoutParams(
+                    1,
+                    1,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                    PixelFormat.TRANSLUCENT,
+                )
+                params.gravity = Gravity.TOP or Gravity.START
+                params.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_OFF
+                val view = View(this)
+                manager.addView(view, params)
+                dimView = view
+                AppLog.info("------------- 手机屏幕已调暗 -------------")
+            } else if (!on && current != null) {
+                manager.removeView(current)
+                dimView = null
+                AppLog.info("------------- 手机屏幕亮度已恢复 -------------")
+            }
+        } catch (error: Exception) {
+            AppLog.error("调整屏幕亮度失败", error)
+        }
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+
+    override fun onInterrupt() = Unit
+
+    /**
+     * 在主线程执行一段操作，最多等 800 毫秒。
+     * 参数 block 的返回值是要告诉 Mac 的失败原因，成功时返回 null。
+     * 注意：不要在主线程里调用，否则会卡住。
+     */
+    private fun runOnMain(block: () -> String?): String? {
+        val box = AtomicReference<String?>(null)
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            try {
+                box.set(block())
+            } catch (error: Exception) {
+                AppLog.error("执行手机操作失败", error)
+                box.set("这次操作失败了")
+            } finally {
+                latch.countDown()
+            }
+        }
+        latch.await(800, TimeUnit.MILLISECONDS)
+        return box.get()
+    }
+
+    /** 点击。坐标是 0 到 1，左上角为原点。系统要求路径不能是一个点，所以向右移 1 像素。 */
+    private fun performTap(xNorm: Float, yNorm: Float) {
+        if (!alive) return
+        val (x, y) = toPixel(xNorm, yNorm)
+        dispatchPath(x, y, x + 1f, y, 40)
+    }
+
+    /** 滑动或长按。起点终点几乎重合时当成按住。durationMs 是按住的毫秒数。 */
+    private fun performSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Int) {
+        if (!alive) return
+        val (px1, py1) = toPixel(x1, y1)
+        var (px2, py2) = toPixel(x2, y2)
+        if (abs(px1 - px2) < 1f && abs(py1 - py2) < 1f) px2 = px1 + 1f
+        dispatchPath(px1, py1, px2, py2, durationMs.coerceIn(40, 5000).toLong())
+    }
+
+    /** 把比例坐标换成这块屏幕上的像素。 */
+    private fun toPixel(xNorm: Float, yNorm: Float): Pair<Float, Float> {
+        val (width, height) = DisplaySize.realPixels(this)
+        val x = xNorm.coerceIn(0f, 1f) * (width - 1)
+        val y = yNorm.coerceIn(0f, 1f) * (height - 1)
+        return x to y
+    }
+
+    /** 发出一条手势。失败只记日志，不打断投屏。 */
+    private fun dispatchPath(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
+        val path = Path().apply {
+            moveTo(x1, y1)
+            lineTo(x2, y2)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0, durationMs)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        val accepted = dispatchGesture(gesture, object : GestureResultCallback() {
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                AppLog.error("手势被系统取消")
+            }
+        }, null)
+        if (!accepted) AppLog.error("系统没有接受这次手势")
+    }
+
+    /**
+     * 拿到系统给辅助功能的打字通道，可以像输入法一样在光标处写字、删字、按回车。
+     * 返回 null 表示用不了：系统低于安卓 13，或者手机上现在没有输入框在等输入。
+     */
+    private fun typingChannel(): InputMethod.AccessibilityInputConnection? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+        val method = inputMethod ?: return null
+        return if (method.currentInputStarted) method.currentInputConnection else null
+    }
+
+    /**
+     * 通过打字通道执行一个按键，效果和手机接了一把实体键盘一样。
+     * 参数 channel 是打字通道，code 用 Protocol.KEY_ 开头的常量，modifiers 用 Protocol.MOD_ 开头的常量。
+     * 回车的规矩和手机键盘一样：输入框右下角是「发送」「搜索」这类按钮时就触发它，否则换行。
+     */
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private fun pressKey(channel: InputMethod.AccessibilityInputConnection, code: Int, modifiers: Int) {
+        val shift = modifiers and Protocol.MOD_SHIFT != 0
+        val word = modifiers and Protocol.MOD_WORD != 0
+        when (code) {
+            Protocol.KEY_BACKSPACE -> sendKey(channel, KeyEvent.KEYCODE_DEL, false, word)
+            Protocol.KEY_DELETE -> sendKey(channel, KeyEvent.KEYCODE_FORWARD_DEL, false, word)
+            Protocol.KEY_TAB -> sendKey(channel, KeyEvent.KEYCODE_TAB, shift, false)
+            Protocol.KEY_LEFT -> sendKey(channel, KeyEvent.KEYCODE_DPAD_LEFT, shift, word)
+            Protocol.KEY_RIGHT -> sendKey(channel, KeyEvent.KEYCODE_DPAD_RIGHT, shift, word)
+            Protocol.KEY_UP -> sendKey(channel, KeyEvent.KEYCODE_DPAD_UP, shift, false)
+            Protocol.KEY_DOWN -> sendKey(channel, KeyEvent.KEYCODE_DPAD_DOWN, shift, false)
+            Protocol.KEY_LINE_START -> sendKey(channel, KeyEvent.KEYCODE_MOVE_HOME, shift, false)
+            Protocol.KEY_LINE_END -> sendKey(channel, KeyEvent.KEYCODE_MOVE_END, shift, false)
+            Protocol.KEY_TEXT_START -> sendKey(channel, KeyEvent.KEYCODE_MOVE_HOME, shift, true)
+            Protocol.KEY_TEXT_END -> sendKey(channel, KeyEvent.KEYCODE_MOVE_END, shift, true)
+            Protocol.KEY_SELECT_ALL -> channel.performContextMenuAction(android.R.id.selectAll)
+            Protocol.KEY_COPY -> channel.performContextMenuAction(android.R.id.copy)
+            Protocol.KEY_CUT -> channel.performContextMenuAction(android.R.id.cut)
+            Protocol.KEY_UNDO -> channel.performContextMenuAction(android.R.id.undo)
+            Protocol.KEY_REDO -> channel.performContextMenuAction(android.R.id.redo)
+            Protocol.KEY_ENTER -> {
+                val options = inputMethod?.currentInputEditorInfo?.imeOptions ?: 0
+                val action = options and EditorInfo.IME_MASK_ACTION
+                val hasAction = options and EditorInfo.IME_FLAG_NO_ENTER_ACTION == 0 &&
+                    action != EditorInfo.IME_ACTION_NONE &&
+                    action != EditorInfo.IME_ACTION_UNSPECIFIED
+                if (hasAction) channel.performEditorAction(action) else sendKey(channel, KeyEvent.KEYCODE_ENTER, false, false)
+            }
+        }
+    }
+
+    /**
+     * 按下再松开一个键。
+     * 参数 keyCode 用 KeyEvent.KEYCODE_ 开头的常量。shift 为 true 是按着 Shift，用来选中文字。
+     * ctrl 为 true 是按着 Ctrl，安卓里表示按词移动、按词删除，或者跳到全文开头结尾。
+     * 注意：输入框是靠真的收到 Shift 键按下才开始选中的，所以 Shift 要单独按下、最后再松开。
+     */
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private fun sendKey(channel: InputMethod.AccessibilityInputConnection, keyCode: Int, shift: Boolean, ctrl: Boolean) {
+        val now = SystemClock.uptimeMillis()
+        val shiftMeta = if (shift) KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON else 0
+        val meta = shiftMeta or (if (ctrl) KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON else 0)
+        if (shift) channel.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SHIFT_LEFT, 0, shiftMeta))
+        channel.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, meta))
+        channel.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, meta))
+        if (shift) channel.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_SHIFT_LEFT, 0, 0))
+    }
+
+    /**
+     * 打字通道用不了时的按键处理。
+     * 方向键当成滑动，用来翻页。退格和回车用老办法改输入框。其他按键需要先点中一个输入框。
+     */
+    private fun pressKeyWithoutChannel(code: Int): String? {
+        when (code) {
+            Protocol.KEY_UP -> performSwipe(0.5f, 0.62f, 0.5f, 0.38f, 180)
+            Protocol.KEY_DOWN -> performSwipe(0.5f, 0.38f, 0.5f, 0.62f, 180)
+            Protocol.KEY_LEFT -> performSwipe(0.62f, 0.5f, 0.38f, 0.5f, 180)
+            Protocol.KEY_RIGHT -> performSwipe(0.38f, 0.5f, 0.62f, 0.5f, 180)
+            else -> {
+                val node = findEditable() ?: return "先在画面里点一下输入框"
+                when (code) {
+                    Protocol.KEY_BACKSPACE -> {
+                        val current = currentText(node)
+                        if (current.isNotEmpty() && !setText(node, dropLastCodePoint(current))) return "这个输入框删不掉字"
+                    }
+                    Protocol.KEY_ENTER -> {
+                        val entered = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                            node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                        if (!entered) return "这个输入框没有回车"
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    /** 找到当前正在输入的框。没有聚焦的可编辑框时返回 null。只在打字通道用不了时才用它。 */
+    private fun findEditable(): AccessibilityNodeInfo? {
+        val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null && focused.isEditable) return focused
+        val root = rootInActiveWindow ?: return null
+        val again = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        return if (again != null && again.isEditable) again else null
+    }
+
+    /** 输入框里现在的文字。框是空的、只显示灰色提示语时返回空字符串。 */
+    private fun currentText(node: AccessibilityNodeInfo): String {
+        return if (node.isShowingHintText) "" else node.text?.toString() ?: ""
+    }
+
+    /** 用辅助功能把输入框的文字整段换掉。返回值 false 表示这个框不让程序写。 */
+    private fun setText(node: AccessibilityNodeInfo, text: String): Boolean {
+        val args = Bundle()
+        args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    }
+
+    /** 删掉最后一个字，表情符号按一个字算，不会拆成半个。 */
+    private fun dropLastCodePoint(text: String): String {
+        if (text.isEmpty()) return text
+        val cut = text.offsetByCodePoints(text.length, -1)
+        return text.substring(0, cut)
+    }
+
+    companion object {
+        private const val DISABLED = "手机上还没允许电脑操作，现在只能看不能点。打开手机上的「手镜」，按第 1 步做"
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        @Volatile
+        var instance: MirrorAccessibilityService? = null
+
+        /** 辅助功能被打开或关掉时通知投屏服务。只在投屏过程中有人听。 */
+        @Volatile
+        var onAvailabilityChanged: (() -> Unit)? = null
+
+        /**
+         * 让手机屏幕变到最暗且不熄屏，或恢复。
+         * 参数 on 为 true 是变暗。辅助功能没开时什么都不做。
+         */
+        fun dim(on: Boolean) {
+            val service = instance ?: return
+            mainHandler.post { service.applyDim(on) }
+        }
+
+        /**
+         * 系统设置里是否已经允许手镜。
+         * 参数 context 用来读系统设置。返回值 true 表示开关是开的。
+         * 注意：开关刚打开的一瞬间，服务可能还没连上。
+         */
+        fun isEnabled(context: Context): Boolean {
+            val component = ComponentName(context, MirrorAccessibilityService::class.java)
+            val enabled = Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            ) ?: return false
+            return enabled.split(':').any { part ->
+                ComponentName.unflattenFromString(part) == component
+            }
+        }
+
+        /** 点击。成功返回 null，辅助功能没开时返回一句给 Mac 看的说明。 */
+        fun tap(x: Float, y: Float): String? {
+            val service = instance ?: return DISABLED
+            mainHandler.post { service.performTap(x, y) }
+            return null
+        }
+
+        /** 滑动。坐标都是 0 到 1。 */
+        fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Int): String? {
+            val service = instance ?: return DISABLED
+            mainHandler.post { service.performSwipe(x1, y1, x2, y2, durationMs) }
+            return null
+        }
+
+        /**
+         * 把 Mac 上打的字写进手机当前的输入框。
+         * 优先走打字通道，写在光标所在的位置。通道用不了时退回老办法，接在原有文字的最后面。
+         * 成功返回 null，否则返回一句给 Mac 看的提示。
+         */
+        fun insertText(text: String): String? {
+            val service = instance ?: return DISABLED
+            return service.runOnMain {
+                val channel = service.typingChannel()
+                if (channel != null) {
+                    channel.commitText(text, 1, null)
+                    return@runOnMain null
+                }
+                AppLog.info("打字通道用不了，改用整段替换的老办法")
+                val node = service.findEditable() ?: return@runOnMain "先在画面里点一下输入框，再打字"
+                if (service.setText(node, service.currentText(node) + text)) null else "这个输入框不让写入"
+            }
+        }
+
+        /**
+         * 键盘上不是文字的按键：退格、回车、方向键、全选、复制、撤销等。
+         * 参数 code 用 Protocol.KEY_ 开头的常量，modifiers 用 Protocol.MOD_ 开头的常量。
+         * 成功返回 null，否则返回一句给 Mac 看的提示。
+         */
+        fun key(code: Int, modifiers: Int): String? {
+            val service = instance ?: return DISABLED
+            return service.runOnMain {
+                val channel = service.typingChannel()
+                if (channel != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    service.pressKey(channel, code, modifiers)
+                    null
+                } else {
+                    service.pressKeyWithoutChannel(code)
+                }
+            }
+        }
+
+        /**
+         * 输入框里现在选中的文字，复制、剪切时用来同步给 Mac 的剪贴板。
+         * 没选中东西、没有输入框在输入、或者系统低于安卓 13 时返回 null。
+         */
+        fun selectedText(): String? {
+            val service = instance ?: return null
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+            val box = AtomicReference<String?>(null)
+            service.runOnMain {
+                // 前后各取 0 个字，拿回来的就只有选中的那一段
+                val around = service.typingChannel()?.getSurroundingText(0, 0, 0)
+                if (around != null) {
+                    box.set(around.text.subSequence(around.selectionStart, around.selectionEnd).toString())
+                }
+                null
+            }
+            return box.get()?.takeIf { it.isNotEmpty() }
+        }
+
+        /** 手机上正开着的应用的包名，比如微信。辅助功能没开或者读不到时返回 null。 */
+        fun foregroundPackage(): String? {
+            return instance?.rootInActiveWindow?.packageName?.toString()
+        }
+
+        /** 返回、主页、最近任务或锁屏。参数 code 用 Protocol 里的 BUTTON 常量。 */
+        fun button(code: Int): String? {
+            val service = instance ?: return DISABLED
+            if (code == Protocol.BUTTON_LOCK && Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+                return "这台手机的系统太旧，不能从电脑锁屏"
+            }
+            mainHandler.post {
+                when (code) {
+                    Protocol.BUTTON_BACK -> service.performGlobalAction(GLOBAL_ACTION_BACK)
+                    Protocol.BUTTON_HOME -> service.performGlobalAction(GLOBAL_ACTION_HOME)
+                    Protocol.BUTTON_RECENTS -> service.performGlobalAction(GLOBAL_ACTION_RECENTS)
+                    Protocol.BUTTON_LOCK -> service.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+                }
+            }
+            return null
+        }
+
+        /** 回到桌面。第一次连上时用，避免验证码一直占着画面。 */
+        fun home() {
+            button(Protocol.BUTTON_HOME)
+        }
+    }
+}

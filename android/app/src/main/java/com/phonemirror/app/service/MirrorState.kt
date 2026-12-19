@@ -1,0 +1,51 @@
+package com.phonemirror.app.service
+
+import android.os.Handler
+import android.os.Looper
+import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * 投屏现在处于什么状态，给页面显示用。
+ * 服务在后台改这些字段，页面听着变化刷新连接状态。
+ * 注意：改完一定要 publish，不然页面还是旧的。验证码不在这里，在 CodeStore。
+ */
+object MirrorState {
+    @Volatile var running: Boolean = false
+    @Volatile var host: String = ""
+    @Volatile var port: Int = 0
+    @Volatile var clientConnected: Boolean = false
+    @Volatile var lastError: String = ""
+
+    private val listeners = CopyOnWriteArrayList<() -> Unit>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /**
+     * 注册一个刷新回调。
+     * 返回值是取消注册的函数，页面离开时调用。
+     */
+    fun listen(listener: () -> Unit): () -> Unit {
+        listeners.add(listener)
+        return { listeners.remove(listener) }
+    }
+
+    /** 通知页面刷新。已经在主线程就直接调，否则丢回主线程。 */
+    fun publish() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            listeners.forEach { it.invoke() }
+        } else {
+            mainHandler.post { listeners.forEach { it.invoke() } }
+        }
+    }
+
+    /**
+     * 投屏结束时清空。参数 error 留空表示正常停止，否则页面把这句话显示出来。
+     */
+    fun reset(error: String = "") {
+        running = false
+        host = ""
+        port = 0
+        clientConnected = false
+        lastError = error
+        publish()
+    }
+}

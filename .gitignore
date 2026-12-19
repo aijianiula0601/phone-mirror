@@ -1,0 +1,15 @@
+.gradle/
+.kotlin/
+build/
+local.properties
+*.iml
+.idea/
+mac/.build/
+dist/
+android/dist/
+mac/dist/
+.DS_Store
+captures/
+*.apk
+*.dmg
+

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 允许分享出去的目录：只有缓存里收 Mac 文件的那个子目录，名字要和 FileReceiver.FOLDER 一致 -->
+<paths>
+    <cache-path
+        name="incoming"
+        path="incoming/" />
+</paths>
