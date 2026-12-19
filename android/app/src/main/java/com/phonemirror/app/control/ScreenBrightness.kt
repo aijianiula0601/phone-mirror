@@ -81,12 +81,12 @@ object ScreenBrightness {
 
     /**
      * 写成手动亮度。
-     * 参数 level 是 0 到 100。0 也留一点点亮，避免有的手机把 0 当成关屏。
+     * 参数 level 是 0 到 100。0 写成系统允许的最低亮度，接近黑屏。
      */
     private fun write(context: Context, level: Int) {
         val resolver = context.contentResolver
         maxValue = maxValue.coerceAtLeast(Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, 1))
-        val value = (maxValue * level / 100).coerceIn(1, maxValue)
+        val value = if (level <= 0) 1 else (maxValue * level / 100).coerceIn(1, maxValue)
         Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
         Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, value)
         AppLog.info("------------- 屏幕亮度定在 ${level}%，系统值 ${value} -------------")
