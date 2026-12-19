@@ -30,6 +30,8 @@
 
 窗口上方出现橙色提示，说明手机还没「允许电脑操作」，这时只能看不能点。
 
+手机如果选了共享某些应用，打开没选的应用时窗口会变成黑屏。银行、信用卡、银联这类应用一律黑屏，操作也不会生效。
+
 ## 代码在哪
 
 - `Sources/PhoneMirror/`：应用代码。`MirrorSession` 管连接，`ConnectView` 是输入验证码的页面，`MirrorView` 是连上后的页面，`BrightnessPanel` 是点「亮度」弹出的滑块，`ScreenCanvas` 把鼠标键盘换成手机上的操作，`ScreenCanvasTyping` 负责接 Mac 的输入法，`ScreenCanvasDrop` 负责接拖进来的文件。

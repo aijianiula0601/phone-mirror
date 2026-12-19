@@ -2,6 +2,7 @@ package com.phonemirror.app.net
 
 import com.phonemirror.app.control.MirrorAccessibilityService
 import com.phonemirror.app.files.FileReceiver
+import com.phonemirror.app.privacy.BankGuard
 import com.phonemirror.app.util.AppLog
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -112,12 +113,34 @@ class ControlServer(
     fun offerFrame(jpeg: ByteArray) {
         lastFrame = jpeg
         if (!authed.get() || !running.get()) return
-        latestFrame.set(jpeg)
+        latestFrame.set(visibleFrame(jpeg))
         try {
             writer.execute { drainFrames() }
         } catch (error: Exception) {
             AppLog.error("画面发送队列已关闭", error)
         }
+    }
+
+    /**
+     * 当前应用不能共享时，马上换电脑上看到的画面。
+     * 挡住就发黑屏。放开就把刚才留下的真实画面补回去，免得屏幕不动时一直黑着。
+     */
+    fun refreshPrivacy() {
+        if (!authed.get() || !running.get()) return
+        val real = lastFrame
+        val frame = if (BankGuard.blocked()) BankGuard.blackJpeg() else real ?: return
+        latestFrame.set(frame)
+        try {
+            writer.execute { drainFrames() }
+        } catch (error: Exception) {
+            AppLog.error("刷新隐私画面失败", error)
+        }
+        if (BankGuard.blocked()) tell(BankGuard.refuseMessage())
+    }
+
+    /** 当前应用不能共享时给电脑黑屏，否则给真实画面。 */
+    private fun visibleFrame(jpeg: ByteArray): ByteArray {
+        return if (BankGuard.blocked()) BankGuard.blackJpeg() else jpeg
     }
 
     /** 从队列里把最新画面写进当前连接。没有连接或没有新画面就返回。 */
@@ -188,10 +211,11 @@ class ControlServer(
             }
             sendControl(MirrorAccessibilityService.instance != null)
             // 屏幕不动的时候手机不会出新画面，把手头最新的一帧补给刚连上的电脑
-            val pending = lastFrame
+            val pending = lastFrame?.let { visibleFrame(it) } ?: if (BankGuard.blocked()) BankGuard.blackJpeg() else null
             if (pending != null && latestFrame.compareAndSet(null, pending)) {
                 writer.execute { drainFrames() }
             }
+            if (BankGuard.blocked()) tell(BankGuard.refuseMessage())
             AppLog.info("------------- 验证码通过，开始发送画面 -------------")
             while (running.get()) {
                 val (type, payload) = try {
@@ -209,8 +233,8 @@ class ControlServer(
                     Protocol.TYPE_BUTTON -> handleButton(payload)
                     Protocol.TYPE_BRIGHTNESS -> handleBrightness(payload)
                     Protocol.TYPE_FILE_BEGIN -> handleFileBegin(payload)
-                    Protocol.TYPE_FILE_CHUNK -> tell(files.chunk(payload))
-                    Protocol.TYPE_FILE_END -> tell(files.end(payload.firstOrNull()?.toInt() == 1))
+                    Protocol.TYPE_FILE_CHUNK -> if (!refuseBank()) tell(files.chunk(payload)) else files.reset()
+                    Protocol.TYPE_FILE_END -> if (!refuseBank()) tell(files.end(payload.firstOrNull()?.toInt() == 1)) else files.reset()
                     else -> AppLog.info("忽略未知消息类型 ${type}")
                 }
             }
@@ -281,12 +305,14 @@ class ControlServer(
 
     /** 把比例坐标变成点击。辅助功能没开时告诉电脑一声，最多 5 秒说一次。 */
     private fun handleTap(payload: ByteArray) {
+        if (refuseBank()) return
         val point = Protocol.readPoint(payload) ?: return
         report(MirrorAccessibilityService.tap(point.first, point.second))
     }
 
     /** 把比例坐标变成滑动或长按。 */
     private fun handleSwipe(payload: ByteArray) {
+        if (refuseBank()) return
         val swipe = Protocol.readSwipe(payload) ?: return
         report(
             MirrorAccessibilityService.swipe(
@@ -301,6 +327,7 @@ class ControlServer(
 
     /** 把文字追加进手机上正在聚焦的输入框。 */
     private fun handleText(payload: ByteArray) {
+        if (refuseBank()) return
         val text = Protocol.readText(payload) ?: return
         report(MirrorAccessibilityService.insertText(text))
     }
@@ -311,6 +338,7 @@ class ControlServer(
      * 复制和剪切会先把选中的文字发给 Mac，这样 Mac 的剪贴板里也有一份。
      */
     private fun handleKey(payload: ByteArray) {
+        if (refuseBank()) return
         if (payload.isEmpty()) return
         val code = payload[0].toInt() and 0xFF
         val modifiers = if (payload.size > 1) payload[1].toInt() and 0xFF else 0
@@ -323,6 +351,7 @@ class ControlServer(
 
     /** Mac 开始传一个文件。开头信息读不出来就不收。 */
     private fun handleFileBegin(payload: ByteArray) {
+        if (refuseBank()) return
         val head = Protocol.readFileBegin(payload)
         if (head == null) {
             AppLog.error("文件开头信息格式不对")
@@ -339,8 +368,19 @@ class ControlServer(
 
     /** 返回、主页、最近任务。 */
     private fun handleButton(payload: ByteArray) {
+        if (refuseBank()) return
         if (payload.isEmpty()) return
         report(MirrorAccessibilityService.button(payload[0].toInt() and 0xFF))
+    }
+
+    /**
+     * 当前应用不能共享时拒绝电脑操作。
+     * 返回值 true 表示已经拒绝，调用方不要再执行。
+     */
+    private fun refuseBank(): Boolean {
+        if (!BankGuard.blocked()) return false
+        report(BankGuard.refuseMessage())
+        return true
     }
 
     /** 把一句话发给电脑显示出来。null 表示没什么要说的。传文件的结果用它，每一句都要送到。 */

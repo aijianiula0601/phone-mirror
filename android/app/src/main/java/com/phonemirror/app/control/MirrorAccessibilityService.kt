@@ -24,6 +24,7 @@ import android.view.inputmethod.EditorInfo
 import androidx.annotation.RequiresApi
 import com.phonemirror.app.capture.DisplaySize
 import com.phonemirror.app.net.Protocol
+import com.phonemirror.app.privacy.BankGuard
 import com.phonemirror.app.util.AppLog
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -45,6 +46,7 @@ class MirrorAccessibilityService : AccessibilityService() {
         alive = true
         instance = this
         AppLog.info("------------- 辅助功能已连接 -------------")
+        BankGuard.prepare(this)
         onAvailabilityChanged?.invoke()
     }
 
@@ -105,7 +107,20 @@ class MirrorAccessibilityService : AccessibilityService() {
         }
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+    /**
+     * 窗口切换时记下当前前台应用，银行相关应用在前面就挡住投屏。
+     * 参数 event 是系统送来的辅助功能事件。空事件忽略。
+     */
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val type = event?.eventType ?: return
+        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            type != AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        ) {
+            return
+        }
+        BankGuard.onForeground(event.packageName?.toString())
+        BankGuard.syncFromAccessibility()
+    }
 
     override fun onInterrupt() = Unit
 
@@ -427,6 +442,7 @@ class MirrorAccessibilityService : AccessibilityService() {
 
         /** 点击。成功返回 null，辅助功能没开时返回一句给 Mac 看的说明。 */
         fun tap(x: Float, y: Float): String? {
+            if (BankGuard.blocked()) return BankGuard.refuseMessage()
             val service = instance ?: return DISABLED
             mainHandler.post { service.performTap(x, y) }
             return null
@@ -434,6 +450,7 @@ class MirrorAccessibilityService : AccessibilityService() {
 
         /** 滑动。坐标都是 0 到 1。 */
         fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Int): String? {
+            if (BankGuard.blocked()) return BankGuard.refuseMessage()
             val service = instance ?: return DISABLED
             mainHandler.post { service.performSwipe(x1, y1, x2, y2, durationMs) }
             return null
@@ -445,6 +462,7 @@ class MirrorAccessibilityService : AccessibilityService() {
          * 成功返回 null，否则返回一句给 Mac 看的提示。
          */
         fun insertText(text: String): String? {
+            if (BankGuard.blocked()) return BankGuard.refuseMessage()
             val service = instance ?: return DISABLED
             return service.runOnMain {
                 val channel = service.typingChannel()
@@ -464,6 +482,7 @@ class MirrorAccessibilityService : AccessibilityService() {
          * 成功返回 null，否则返回一句给 Mac 看的提示。
          */
         fun key(code: Int, modifiers: Int): String? {
+            if (BankGuard.blocked()) return BankGuard.refuseMessage()
             val service = instance ?: return DISABLED
             return service.runOnMain {
                 val channel = service.typingChannel()
@@ -481,6 +500,7 @@ class MirrorAccessibilityService : AccessibilityService() {
          * 没选中东西、没有输入框在输入、或者系统低于安卓 13 时返回 null。
          */
         fun selectedText(): String? {
+            if (BankGuard.blocked()) return null
             val service = instance ?: return null
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
             val box = AtomicReference<String?>(null)
@@ -502,6 +522,7 @@ class MirrorAccessibilityService : AccessibilityService() {
 
         /** 返回、主页、最近任务或锁屏。参数 code 用 Protocol 里的 BUTTON 常量。 */
         fun button(code: Int): String? {
+            if (BankGuard.blocked()) return BankGuard.refuseMessage()
             val service = instance ?: return DISABLED
             if (code == Protocol.BUTTON_LOCK && Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
                 return "这台手机的系统太旧，不能从电脑锁屏"

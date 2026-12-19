@@ -8,8 +8,6 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
-import android.media.projection.MediaProjection
-import android.media.projection.MediaProjectionManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -18,13 +16,14 @@ import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.phonemirror.app.R
-import com.phonemirror.app.capture.FrameCapturer
+import com.phonemirror.app.capture.ScreenshotCapturer
 import com.phonemirror.app.control.MirrorAccessibilityService
 import com.phonemirror.app.control.ScreenBrightness
 import com.phonemirror.app.files.FileReceiver
 import com.phonemirror.app.net.ControlServer
 import com.phonemirror.app.net.DiscoveryResponder
 import com.phonemirror.app.net.NetAddresses
+import com.phonemirror.app.privacy.BankGuard
 import com.phonemirror.app.ui.MainActivity
 import com.phonemirror.app.util.AppLog
 import java.util.concurrent.atomic.AtomicBoolean
@@ -37,8 +36,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class MirrorService : Service() {
     private val closed = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var projection: MediaProjection? = null
-    private var capturer: FrameCapturer? = null
+    private var capturer: ScreenshotCapturer? = null
     private var server: ControlServer? = null
     private var discovery: DiscoveryResponder? = null
     /** Mac 上现在定的亮度百分比。null 是没定，用手机自己的亮度。电脑一断开就回到 null。 */
@@ -48,6 +46,8 @@ class MirrorService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var autoHomed = false
+    /** 这次是不是要共享整个屏幕。 */
+    private var shareAll = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -82,18 +82,18 @@ class MirrorService : Service() {
 
     /**
      * 真正开始投屏。
-     * 参数 intent 里带着用户刚点过的录屏许可。缺了许可就停掉并告诉页面。
+     * 参数 intent 里带着这次要共享整个屏幕，还是只共享某些应用。
      */
     private fun begin(intent: Intent) {
-        val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, RESULT_CANCELED)
-        val data = projectionIntent(intent)
-        if (resultCode != RESULT_OK || data == null) {
-            shutdown("没有录屏许可")
-            return
-        }
         val host = NetAddresses.preferredIpv4()
         if (host == null) {
             shutdown("没找到 Wi-Fi 地址，先和 Mac 连同一个网络")
+            return
+        }
+        shareAll = intent.getBooleanExtra(EXTRA_SHARE_ALL, ShareSession.shareAll)
+        val shared = intent.getStringArrayListExtra(EXTRA_PACKAGES) ?: ShareSession.packages
+        if (!shareAll && shared.isEmpty()) {
+            shutdown("没有选择要共享的应用")
             return
         }
         // ------------ 取出固定验证码并开始投屏 ---------------
@@ -111,29 +111,21 @@ class MirrorService : Service() {
         acquireLocks()
         ScreenBrightness.restoreIfHeld(this)
         FileReceiver.clearOld(this)
+        BankGuard.setShareAll(shareAll)
+        BankGuard.setSharedApps(shared)
+        BankGuard.prepare(this)
         try {
-            val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            val mediaProjection = manager.getMediaProjection(resultCode, data)
-            if (mediaProjection == null) {
-                shutdown("系统没有给出录屏许可")
-                return
-            }
-            mediaProjection.registerCallback(object : MediaProjection.Callback() {
-                override fun onStop() {
-                    AppLog.info("------------- 系统停止了录屏 -------------")
-                    shutdown("投屏被系统停掉了，手机一锁屏就会这样。解锁后再点一次开始，验证码不变", offerRestart = true)
-                }
-            }, mainHandler)
-            projection = mediaProjection
-            val frameCapturer = FrameCapturer(
+            val frameCapturer = ScreenshotCapturer(
                 context = this,
-                projection = mediaProjection,
-                onFrame = { jpeg -> server?.offerFrame(jpeg) },
+                onFrame = { jpeg ->
+                    BankGuard.syncFromAccessibility()
+                    server?.offerFrame(jpeg)
+                },
                 onSizeChanged = { width, height -> server?.sendScreen(width, height) },
             )
             capturer = frameCapturer
             if (!frameCapturer.start()) {
-                shutdown("画面采集没有启动")
+                shutdown("画面采集没有启动。请确认已打开「允许电脑操作」，并关掉再打开一次")
                 return
             }
             val controlServer = ControlServer(
@@ -151,20 +143,11 @@ class MirrorService : Service() {
             responder.start()
             discovery = responder
             MirrorAccessibilityService.onAvailabilityChanged = { onControlAvailabilityChanged() }
+            BankGuard.onChanged = { server?.refreshPrivacy() }
             AppLog.info("------------- 验证码已就绪，等待 Mac -------------")
         } catch (error: Exception) {
             AppLog.error("投屏启动失败", error)
             shutdown("投屏启动失败：${error.message ?: "未知原因"}")
-        }
-    }
-
-    /** 从启动参数里取出录屏许可。Android 13 之后要用带类型的读法。 */
-    private fun projectionIntent(intent: Intent): Intent? {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
-        } else {
-            @Suppress("DEPRECATION")
-            intent.getParcelableExtra(EXTRA_DATA)
         }
     }
 
@@ -180,7 +163,7 @@ class MirrorService : Service() {
 
     /**
      * 电脑连上或断开时更新通知。
-     * 连上：第一次连上会回到桌面。断开：Mac 调过的亮度交还给手机。
+     * 连上：共享整个屏幕时回到桌面，只共享某些应用时打开其中一个。断开：Mac 调过的亮度交还给手机。
      */
     private fun onConnectionChanged(connected: Boolean) {
         // 停止投屏时连接也会断一次，这时候不要再把通知发回来
@@ -195,7 +178,22 @@ class MirrorService : Service() {
         }
         if (connected && !autoHomed) {
             autoHomed = true
-            mainHandler.postDelayed({ MirrorAccessibilityService.home() }, 600)
+            mainHandler.postDelayed({
+                if (BankGuard.firstShared() == null) MirrorAccessibilityService.home() else openSharedApp()
+            }, 600)
+        }
+    }
+
+    /** 打开这次共享名单里的第一个应用，免得电脑一直对着桌面黑屏。打不开就保持现状。 */
+    private fun openSharedApp() {
+        val packageName = BankGuard.firstShared() ?: return
+        val launch = packageManager.getLaunchIntentForPackage(packageName) ?: return
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            startActivity(launch)
+            AppLog.info("------------- 已打开共享应用 -------------")
+        } catch (error: Exception) {
+            AppLog.error("打开共享应用失败", error)
         }
     }
 
@@ -215,6 +213,7 @@ class MirrorService : Service() {
         if (!closed.compareAndSet(false, true)) return
         AppLog.info("------------- 停止投屏 -------------")
         MirrorAccessibilityService.onAvailabilityChanged = null
+        BankGuard.reset()
         ScreenBrightness.apply(this, null)
         try {
             discovery?.close()
@@ -234,12 +233,6 @@ class MirrorService : Service() {
             AppLog.error("停止采集失败", closeError)
         }
         capturer = null
-        try {
-            projection?.stop()
-        } catch (closeError: Exception) {
-            AppLog.error("停止录屏失败", closeError)
-        }
-        projection = null
         releaseLocks()
         MirrorState.reset(error)
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -247,7 +240,7 @@ class MirrorService : Service() {
         stopSelf()
     }
 
-    /** 进入前台，系统才允许继续录屏。通知通道在这里顺手建好。 */
+    /** 进入前台，系统才允许投屏服务在后台继续跑。通知通道在这里顺手建好。 */
     private fun startAsForeground() {
         ensureChannel()
         val notification = buildNotification(MirrorState.clientConnected)
@@ -255,7 +248,7 @@ class MirrorService : Service() {
             startForeground(
                 NOTIF_ID,
                 notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
             )
         } else {
             startForeground(NOTIF_ID, notification)
@@ -383,12 +376,10 @@ class MirrorService : Service() {
 
     companion object {
         const val ACTION_STOP = "com.phonemirror.app.STOP"
-        const val EXTRA_RESULT_CODE = "resultCode"
-        const val EXTRA_DATA = "data"
+        const val EXTRA_PACKAGES = "packages"
+        const val EXTRA_SHARE_ALL = "shareAll"
         private const val CHANNEL_ID = "phonemirror"
         private const val NOTIF_ID = 17
         private const val RESTART_NOTIF_ID = 18
-        private const val RESULT_CANCELED = 0
-        private const val RESULT_OK = -1
     }
 }

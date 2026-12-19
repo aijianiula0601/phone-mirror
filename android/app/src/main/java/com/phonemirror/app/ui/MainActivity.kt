@@ -3,8 +3,6 @@ package com.phonemirror.app.ui
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.projection.MediaProjectionConfig
-import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -15,12 +13,15 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.phonemirror.app.R
 import com.phonemirror.app.control.MirrorAccessibilityService
 import com.phonemirror.app.net.NetAddresses
 import com.phonemirror.app.service.CodeStore
 import com.phonemirror.app.service.MirrorService
 import com.phonemirror.app.service.MirrorState
+import com.phonemirror.app.service.ShareSession
+import com.phonemirror.app.util.AppLog
 
 /**
  * 手镜首页。
@@ -36,26 +37,30 @@ class MainActivity : AppCompatActivity() {
     private lateinit var toggleButton: MaterialButton
     private var stopListen: (() -> Unit)? = null
 
-    private val captureLauncher = registerForActivityResult(
+    /** 这次准备共享的应用。选完之后才去申请录屏。共享整个屏幕时是空的。 */
+    private var pendingPackages = arrayListOf<String>()
+    /** true 表示这次共享整个屏幕。 */
+    private var pendingShareAll = false
+
+    private val pickLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
-        val data = result.data
-        if (result.resultCode != RESULT_OK || data == null) {
-            MirrorState.lastError = "你取消了录屏授权，再点一次开始"
+        val packages = result.data?.getStringArrayListExtra(AppPickActivity.EXTRA_PACKAGES)
+        if (result.resultCode != RESULT_OK || packages.isNullOrEmpty()) {
+            MirrorState.lastError = "先选择要共享的应用，再开始投屏"
             render()
             return@registerForActivityResult
         }
-        val serviceIntent = Intent(this, MirrorService::class.java).apply {
-            putExtra(MirrorService.EXTRA_RESULT_CODE, result.resultCode)
-            putExtra(MirrorService.EXTRA_DATA, data)
-        }
-        ContextCompat.startForegroundService(this, serviceIntent)
+        pendingPackages = packages
+        pendingShareAll = false
+        ShareSession.chooseApps(packages)
+        startSharing()
     }
 
     private val notificationLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) {
-        launchCapture()
+        chooseShareMode()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -102,7 +107,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 从「投屏停了」那条通知点进来时，直接弹出录屏确认。
+     * 从「投屏停了」那条通知点进来时，重新选择共享方式。
      * 参数 intent 是打开这个页面的那一次请求。用过之后把标记去掉，避免旋转屏幕又弹一次。
      */
     private fun autoStartIfAsked(intent: Intent?) {
@@ -111,7 +116,7 @@ class MainActivity : AppCompatActivity() {
         if (!MirrorState.running) startMirror()
     }
 
-    /** 先要通知权限，再弹出系统录屏确认。通知被拒绝也继续，只是通知栏可能不显示。 */
+    /** 先确认网络，再要通知权限，然后让用户选共享方式。 */
     private fun startMirror() {
         if (NetAddresses.preferredIpv4() == null) {
             MirrorState.lastError = "没连上 Wi-Fi，先和 Mac 连同一个网络"
@@ -125,21 +130,56 @@ class MainActivity : AppCompatActivity() {
             notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             return
         }
-        launchCapture()
+        chooseShareMode()
     }
 
     /**
-     * 弹出系统的录屏确认框。用户点允许之后，结果会回到 captureLauncher。
-     * Android 14 起直接指定录整个屏幕，省掉「单个应用 / 整个屏幕」那一步选择。
+     * 先给出两个选择：共享某些应用，或共享整个屏幕。
+     * 共享某些应用放在前面。选它才进入选应用页，而且可以勾多个。
      */
-    private fun launchCapture() {
-        val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val request = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
-        } else {
-            manager.createScreenCaptureIntent()
+    private fun chooseShareMode() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(getString(R.string.share_mode_title))
+            .setItems(
+                arrayOf(getString(R.string.share_some_apps), getString(R.string.share_whole_screen)),
+            ) { _, which ->
+                if (which == 0) startShareApps() else startShareAll()
+            }
+            .setNegativeButton(getString(R.string.share_cancel), null)
+            .show()
+    }
+
+    /** 选了共享某些应用。要先打开允许电脑操作，才能截屏并认出当前是哪个应用。 */
+    private fun startShareApps() {
+        if (!ensureAccessibility()) return
+        pickLauncher.launch(Intent(this, AppPickActivity::class.java))
+    }
+
+    /** 选了共享整个屏幕，直接开始共享，不再弹出系统选择页。 */
+    private fun startShareAll() {
+        if (!ensureAccessibility()) return
+        pendingShareAll = true
+        pendingPackages = arrayListOf()
+        ShareSession.chooseAll()
+        startSharing()
+    }
+
+    /** 没打开允许电脑操作时，截不了屏，也不能认出当前应用。 */
+    private fun ensureAccessibility(): Boolean {
+        if (MirrorAccessibilityService.isEnabled(this)) return true
+        MirrorState.lastError = "先打开「允许电脑操作」，才能开始共享"
+        render()
+        return false
+    }
+
+    /** 按刚才选好的方式直接开始投屏。不再弹出系统的录屏选择页。 */
+    private fun startSharing() {
+        val serviceIntent = Intent(this, MirrorService::class.java).apply {
+            putStringArrayListExtra(MirrorService.EXTRA_PACKAGES, ShareSession.packages)
+            putExtra(MirrorService.EXTRA_SHARE_ALL, ShareSession.shareAll)
         }
-        captureLauncher.launch(request)
+        ContextCompat.startForegroundService(this, serviceIntent)
+        AppLog.info("------------- 已按所选方式开始共享 -------------")
     }
 
     /** 通知服务停止。服务没在跑时什么都不做。 */
