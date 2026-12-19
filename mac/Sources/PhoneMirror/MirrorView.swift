@@ -2,12 +2,12 @@ import SwiftUI
 
 /**
  连上之后的页面。
- 功能：上面是状态和锁屏、断开按钮，中间是手机画面，下面是返回、主页、最近任务和中文输入框。
- 注意：键盘对着手机画面时直接打字、按快捷键就行，文件拖到画面上就发到手机。底部输入框是备用的，适合先写好一整句再发。
+ 功能：上面是状态和亮度、锁屏、断开按钮，中间是手机画面，下面是返回、主页、最近任务。
+ 注意：键盘对着手机画面时直接打字、按快捷键就行，文件拖到画面上就发到手机。
  */
 struct MirrorView: View {
     @ObservedObject var session: MirrorSession
-    @State private var draft = ""
+    @State private var showBrightness = false
 
     var body: some View {
         VStack(spacing: 10) {
@@ -37,7 +37,7 @@ struct MirrorView: View {
         .animation(.easeOut(duration: 0.2), value: session.canControl)
     }
 
-    /** 顶部一行：连接状态，锁屏和断开。 */
+    /** 顶部一行：连接状态，亮度、锁屏和断开。 */
     private var topBar: some View {
         HStack(spacing: 8) {
             Circle()
@@ -50,7 +50,17 @@ struct MirrorView: View {
                 .font(.caption)
                 .foregroundStyle(Theme.subtext)
                 .lineLimit(1)
+                // 窗口窄的时候先省掉这句说明，右边的按钮要完整显示
+                .layoutPriority(-1)
             Spacer()
+            Button {
+                showBrightness.toggle()
+            } label: {
+                Label("亮度", systemImage: "sun.max.fill")
+            }
+            .buttonStyle(PillButtonStyle())
+            .help("调手机屏幕的亮度。调暗了这里照样能看能操作")
+            .popover(isPresented: $showBrightness, arrowEdge: .bottom) { BrightnessPanel(session: session) }
             Button {
                 session.press(Protocol.buttonLock)
             } label: {
@@ -93,27 +103,12 @@ struct MirrorView: View {
         }
     }
 
-    /** 底部两行：手机的三个导航键，还有备用的输入框。 */
+    /** 底部一行：返回、主页、最近任务。 */
     private var bottomBar: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                navButton("返回", "chevron.left", Protocol.buttonBack)
-                navButton("主页", "circle", Protocol.buttonHome)
-                navButton("最近任务", "square.on.square", Protocol.buttonRecents)
-            }
-            HStack(spacing: 8) {
-                TextField("也可以先在这里写好一整句，回车发到手机的输入框", text: $draft)
-                    .textFieldStyle(.plain)
-                    .foregroundStyle(Theme.text)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.line))
-                    .onSubmit(sendDraft)
-                Button("发送", action: sendDraft)
-                    .buttonStyle(PillButtonStyle(filled: true))
-                    .disabled(draft.isEmpty)
-            }
+        HStack(spacing: 10) {
+            navButton("返回", "chevron.left", Protocol.buttonBack)
+            navButton("主页", "circle", Protocol.buttonHome)
+            navButton("最近任务", "square.on.square", Protocol.buttonRecents)
         }
     }
 
@@ -129,13 +124,5 @@ struct MirrorView: View {
                 .frame(maxWidth: .infinity)
         }
         .buttonStyle(PillButtonStyle())
-    }
-
-    /** 把底部输入框的文字发给手机，然后清空。 */
-    private func sendDraft() {
-        let text = draft
-        guard !text.isEmpty else { return }
-        session.sendText(text)
-        draft = ""
     }
 }

@@ -21,11 +21,10 @@
 - 左键点按，拖动是滑动，按住一会儿是长按
 - 右键、Esc 是返回
 - 滚轮翻页，没点中输入框时方向键也可以滑一下
-- 打字：点一下手机里的输入框，直接敲键盘，中文输入法照常用。回车是发送、搜索或换行，Shift+回车 只换行
+- 打字：点一下手机里的输入框，直接敲键盘，中文输入法照常用。回车是发送或搜索，聊天里回车就是点「发送」，Shift+回车 只换行
 - 快捷键：全选、复制、剪切、粘贴、撤销、重做，方向键配 Shift、Option、Command 移动和选中，和 Mac 上打字一样。完整的表在项目根目录的 README
 - 发文件：把文件拖到手机画面上松手。在访达里复制文件再按 Command+V 也行
-- 底部输入框是备用的，可以先写好一整句再回车发过去
-- 右上角「锁屏」让手机锁屏，「断开」结束这次连接
+- 右上角「亮度」点开是一根滑块，拖它调手机屏幕的亮度，调的结果会记住。点「恢复手机自己的亮度」就不再管它。「锁屏」让手机锁屏，「断开」结束这次连接
 
 手机横竖屏切换、折叠或展开时，窗口会自己变成合适的形状。
 
@@ -33,5 +32,5 @@
 
 ## 代码在哪
 
-- `Sources/PhoneMirror/`：应用代码。`MirrorSession` 管连接，`ConnectView` 是输入验证码的页面，`MirrorView` 是连上后的页面，`ScreenCanvas` 把鼠标键盘换成手机上的操作，`ScreenCanvasTyping` 负责接 Mac 的输入法，`ScreenCanvasDrop` 负责接拖进来的文件。
+- `Sources/PhoneMirror/`：应用代码。`MirrorSession` 管连接，`ConnectView` 是输入验证码的页面，`MirrorView` 是连上后的页面，`BrightnessPanel` 是点「亮度」弹出的滑块，`ScreenCanvas` 把鼠标键盘换成手机上的操作，`ScreenCanvasTyping` 负责接 Mac 的输入法，`ScreenCanvasDrop` 负责接拖进来的文件。
 - `icon/`：应用图标和画图标的脚本。

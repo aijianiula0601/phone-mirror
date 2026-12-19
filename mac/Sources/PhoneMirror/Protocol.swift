@@ -24,6 +24,9 @@ enum Protocol {
     static let text: UInt8 = 12
     static let key: UInt8 = 13
     static let button: UInt8 = 14
+    /** 调手机屏幕亮度。载荷 1 个字节：0 到 100 是百分比，brightnessAuto 表示交还给手机自己管。 */
+    static let brightness: UInt8 = 15
+    static let brightnessAuto: UInt8 = 255
     static let fileBegin: UInt8 = 16
     static let fileChunk: UInt8 = 17
     static let fileEnd: UInt8 = 18

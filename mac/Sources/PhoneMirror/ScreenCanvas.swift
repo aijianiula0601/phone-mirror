@@ -156,7 +156,7 @@ final class ScreenCanvasView: NSView {
     /**
      Command 开头的快捷键：全选、复制、剪切、粘贴、撤销、重做。
      返回 true 表示这里处理了，系统不再往下找。
-     注意：只有键盘对着手机画面时才接管，在底部输入框里打字时还是 Mac 自己的全选、复制。
+     注意：只有键盘对着手机画面时才接管。
      */
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard window?.firstResponder === self, event.type == .keyDown, let letter = event.charactersIgnoringModifiers?.lowercased() else {

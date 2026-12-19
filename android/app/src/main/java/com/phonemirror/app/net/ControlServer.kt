@@ -22,6 +22,7 @@ class ControlServer(
     private val code: String,
     private val sizeProvider: () -> Pair<Int, Int>,
     private val files: FileReceiver,
+    private val onBrightness: (Int?) -> String?,
     private val onConnectionChanged: (Boolean) -> Unit,
 ) {
     private val running = AtomicBoolean(false)
@@ -206,6 +207,7 @@ class ControlServer(
                     Protocol.TYPE_TEXT -> handleText(payload)
                     Protocol.TYPE_KEY -> handleKey(payload)
                     Protocol.TYPE_BUTTON -> handleButton(payload)
+                    Protocol.TYPE_BRIGHTNESS -> handleBrightness(payload)
                     Protocol.TYPE_FILE_BEGIN -> handleFileBegin(payload)
                     Protocol.TYPE_FILE_CHUNK -> tell(files.chunk(payload))
                     Protocol.TYPE_FILE_END -> tell(files.end(payload.firstOrNull()?.toInt() == 1))
@@ -327,6 +329,12 @@ class ControlServer(
             return
         }
         tell(files.begin(head.first, head.second))
+    }
+
+    /** Mac 拖了亮度滑块。0 到 100 是百分比，其他值表示把亮度交还给手机。 */
+    private fun handleBrightness(payload: ByteArray) {
+        val value = payload.firstOrNull()?.toInt()?.and(0xFF) ?: return
+        tell(onBrightness(if (value <= 100) value else null))
     }
 
     /** 返回、主页、最近任务。 */

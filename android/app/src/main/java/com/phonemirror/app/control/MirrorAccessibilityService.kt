@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -37,7 +38,7 @@ import kotlin.math.abs
 class MirrorAccessibilityService : AccessibilityService() {
     @Volatile
     private var alive = false
-    private var dimView: View? = null
+    private var brightnessView: View? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -49,7 +50,7 @@ class MirrorAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         alive = false
-        applyDim(false)
+        applyOverlayBrightness(null)
         if (instance === this) instance = null
         AppLog.info("------------- 辅助功能已断开 -------------")
         onAvailabilityChanged?.invoke()
@@ -57,38 +58,46 @@ class MirrorAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * 把手机屏幕压到最暗并保持不熄屏，或者恢复原样。
-     * 做法是放一个 1 像素、看不见、点不到的小窗口，由它告诉系统「亮度最低、别熄屏」。
-     * 参数 on 为 true 是变暗。只在主线程调用。
-     * 注意：屏幕只是变暗，没有锁。锁屏之后系统会停掉录屏。
+     * 用一个看不见的小窗口改这块屏幕的亮度。三星要靠这个，只改系统设置屏幕往往不变。
+     * 参数 level 是 0 到 100。null 表示撤掉小窗口，亮度交还给系统。只在主线程调用。
+     * 注意：最低也留一点亮，避免三星把 0 当成关屏。荣耀不能走这条路，外面会拦住。
      */
-    private fun applyDim(on: Boolean) {
+    private fun applyOverlayBrightness(level: Int?) {
         val manager = getSystemService(WINDOW_SERVICE) as WindowManager
-        val current = dimView
+        val current = brightnessView
         try {
-            if (on && current == null) {
-                val params = WindowManager.LayoutParams(
-                    1,
-                    1,
-                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                        WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
-                    PixelFormat.TRANSLUCENT,
-                )
-                params.gravity = Gravity.TOP or Gravity.START
-                params.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_OFF
+            if (level == null) {
+                if (current != null) {
+                    manager.removeView(current)
+                    brightnessView = null
+                    AppLog.info("------------- 窗口亮度已撤掉 -------------")
+                }
+                return
+            }
+            val params = (current?.layoutParams as? WindowManager.LayoutParams) ?: WindowManager.LayoutParams(
+                1,
+                1,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                PixelFormat.TRANSLUCENT,
+            ).apply { gravity = Gravity.TOP or Gravity.START }
+            // 0% 也留到 0.08，人眼还能看见，不会整屏黑掉
+            params.screenBrightness = (0.08f + 0.92f * level.coerceIn(0, 100) / 100f).coerceAtMost(1f)
+            if (current == null) {
                 val view = View(this)
                 manager.addView(view, params)
-                dimView = view
-                AppLog.info("------------- 手机屏幕已调暗 -------------")
-            } else if (!on && current != null) {
-                manager.removeView(current)
-                dimView = null
-                AppLog.info("------------- 手机屏幕亮度已恢复 -------------")
+                brightnessView = view
+                view.postDelayed({
+                    if (brightnessView === view) manager.updateViewLayout(view, view.layoutParams)
+                }, 250)
+            } else {
+                manager.updateViewLayout(current, params)
             }
+            AppLog.info("------------- 窗口亮度定在 ${level}% -------------")
         } catch (error: Exception) {
-            AppLog.error("调整屏幕亮度失败", error)
+            AppLog.error("调整窗口亮度失败", error)
         }
     }
 
@@ -171,7 +180,8 @@ class MirrorAccessibilityService : AccessibilityService() {
     /**
      * 通过打字通道执行一个按键，效果和手机接了一把实体键盘一样。
      * 参数 channel 是打字通道，code 用 Protocol.KEY_ 开头的常量，modifiers 用 Protocol.MOD_ 开头的常量。
-     * 回车的规矩和手机键盘一样：输入框右下角是「发送」「搜索」这类按钮时就触发它，否则换行。
+     * 回车的规矩：输入框自己带「发送」「搜索」这类动作就触发它。没有的话看输入框旁边有没有「发送」按钮，
+     * 有就替用户点一下（微信聊天就是这种），都没有才换行。
      */
     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     private fun pressKey(channel: InputMethod.AccessibilityInputConnection, code: Int, modifiers: Int) {
@@ -200,7 +210,12 @@ class MirrorAccessibilityService : AccessibilityService() {
                 val hasAction = options and EditorInfo.IME_FLAG_NO_ENTER_ACTION == 0 &&
                     action != EditorInfo.IME_ACTION_NONE &&
                     action != EditorInfo.IME_ACTION_UNSPECIFIED
-                if (hasAction) channel.performEditorAction(action) else sendKey(channel, KeyEvent.KEYCODE_ENTER, false, false)
+                // 先找旁边的「发送」。微信聊天框有时也声明了发送动作，但真正发出去靠的是旁边那个按钮
+                when {
+                    clickSendButton() -> Unit
+                    hasAction -> channel.performEditorAction(action)
+                    else -> sendKey(channel, KeyEvent.KEYCODE_ENTER, false, false)
+                }
             }
         }
     }
@@ -240,7 +255,7 @@ class MirrorAccessibilityService : AccessibilityService() {
                         if (current.isNotEmpty() && !setText(node, dropLastCodePoint(current))) return "这个输入框删不掉字"
                     }
                     Protocol.KEY_ENTER -> {
-                        val entered = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                        val entered = clickSendButton() || Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
                             node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
                         if (!entered) return "这个输入框没有回车"
                     }
@@ -250,13 +265,102 @@ class MirrorAccessibilityService : AccessibilityService() {
         return null
     }
 
-    /** 找到当前正在输入的框。没有聚焦的可编辑框时返回 null。只在打字通道用不了时才用它。 */
+    /**
+     * 替用户点一下输入框旁边的「发送」按钮。
+     * 微信这类聊天输入框，回车默认只是换行，要发出去得点旁边的按钮，所以回车时先来这里找一找。
+     * 返回 true 表示点到了。旁边没有发送按钮时返回 false，调用方再按普通回车处理。
+     * 注意：只认输入框右边、和输入框差不多高的「发送」。聊天记录里别人发的「发送」两个字、写邮件时顶上的发送，都不算。
+     */
+    private fun clickSendButton(): Boolean {
+        val input = findEditable()
+        val root = input?.window?.root ?: rootInActiveWindow ?: return false
+        val inputBounds = Rect()
+        input?.getBoundsInScreen(inputBounds)
+        val screenHeight = DisplaySize.realPixels(this).second
+        val bounds = Rect()
+        for (label in SEND_LABELS) {
+            for (node in root.findAccessibilityNodeInfosByText(label)) {
+                if (!looksLikeSend(node, label)) continue
+                node.getBoundsInScreen(bounds)
+                if (!besideInput(bounds, input, inputBounds, screenHeight)) continue
+                if (pressSend(node, label)) return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * 这个节点是不是「发送」按钮本身。
+     * 参数 node 是找到的节点，label 是要核对的字。
+     * 名字必须一字不差，而且节点得看得见、能用。聊天内容那种又宽又高的文字不算按钮。
+     */
+    private fun looksLikeSend(node: AccessibilityNodeInfo, label: String): Boolean {
+        // findAccessibilityNodeInfosByText 是按「包含」找的，这里再要求一字不差
+        val name = (node.text?.takeIf { it.isNotBlank() } ?: node.contentDescription)?.toString()?.trim()
+        if (!label.equals(name, ignoreCase = true) || !node.isEnabled) return false
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        if (bounds.width() <= 0 || bounds.height() <= 0) return false
+        // 有的应用不把按钮标成「对用户可见」，但位置是对的，所以不拿 isVisibleToUser 卡死
+        val screenHeight = DisplaySize.realPixels(this).second
+        return bounds.height() < screenHeight / 4
+    }
+
+    /**
+     * 发送按钮是不是就在输入框旁边。
+     * 参数 bounds 是按钮位置，input 是输入框，没有输入框时为 null，inputBounds 是输入框位置，screenHeight 是屏幕高度。
+     * 有输入框时：按钮要和输入框在同一条横带上，并且在输入框右边。
+     * 没有输入框时：按钮要在屏幕下半截，聊天输入栏就在那里。
+     */
+    private fun besideInput(bounds: Rect, input: AccessibilityNodeInfo?, inputBounds: Rect, screenHeight: Int): Boolean {
+        if (input == null) return bounds.centerY() > screenHeight * 0.55f
+        val slack = (inputBounds.height() * 0.6f).toInt().coerceAtLeast(24)
+        val sameBand = bounds.bottom > inputBounds.top - slack && bounds.top < inputBounds.bottom + slack
+        val onTheRight = bounds.centerX() >= inputBounds.centerX()
+        return sameBand && onTheRight
+    }
+
+    /**
+     * 点这个发送按钮。自己能点就点自己，否则往上找能点的父节点。都点不动时，改成在按钮中心点一下。
+     * 参数 node 是发送按钮，label 只用来写日志。
+     * 返回 true 表示已经点了，或者已经发出了点击手势。
+     */
+    private fun pressSend(node: AccessibilityNodeInfo, label: String): Boolean {
+        var current: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (current != null && depth < 5) {
+            if (current.isClickable && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                AppLog.info("------------- 回车：替用户点了「${label}」 -------------")
+                return true
+            }
+            current = current.parent
+            depth += 1
+        }
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        val (width, height) = DisplaySize.realPixels(this)
+        if (bounds.isEmpty || width <= 1 || height <= 1) return false
+        performTap(bounds.exactCenterX() / width, bounds.exactCenterY() / height)
+        AppLog.info("------------- 回车：在「${label}」上点了一下 -------------")
+        return true
+    }
+
+    /**
+     * 找到当前正在输入的框。没有聚焦的输入框时返回 null。
+     * 注意：微信的输入框有时不把自己标成可编辑，但它是 EditText，这里也认。
+     */
     private fun findEditable(): AccessibilityNodeInfo? {
-        val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        if (focused != null && focused.isEditable) return focused
+        focusedInput(findFocus(AccessibilityNodeInfo.FOCUS_INPUT))?.let { return it }
         val root = rootInActiveWindow ?: return null
-        val again = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        return if (again != null && again.isEditable) again else null
+        return focusedInput(root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT))
+    }
+
+    /** 这个节点是不是正在输入的框。可编辑，或者类名是输入框，都算。参数 node 可以为 null。 */
+    private fun focusedInput(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isEditable) return node
+        val name = node.className?.toString() ?: return null
+        return if (name.endsWith("EditText")) node else null
     }
 
     /** 输入框里现在的文字。框是空的、只显示灰色提示语时返回空字符串。 */
@@ -279,6 +383,8 @@ class MirrorAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        /** 各种语言里「发送」按钮上写的字。 */
+        private val SEND_LABELS = listOf("发送", "傳送", "Send")
         private const val DISABLED = "手机上还没允许电脑操作，现在只能看不能点。打开手机上的「手镜」，按第 1 步做"
         private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -290,12 +396,13 @@ class MirrorAccessibilityService : AccessibilityService() {
         var onAvailabilityChanged: (() -> Unit)? = null
 
         /**
-         * 让手机屏幕变到最暗且不熄屏，或恢复。
-         * 参数 on 为 true 是变暗。辅助功能没开时什么都不做。
+         * 用小窗口改屏幕亮度。三星上只改系统设置，屏幕常常不动，所以要走这里。
+         * 参数 level 是 0 到 100，null 表示撤掉。辅助功能没开时返回 false。
          */
-        fun dim(on: Boolean) {
-            val service = instance ?: return
-            mainHandler.post { service.applyDim(on) }
+        fun setOverlayBrightness(level: Int?): Boolean {
+            val service = instance ?: return level == null
+            mainHandler.post { service.applyOverlayBrightness(level) }
+            return true
         }
 
         /**

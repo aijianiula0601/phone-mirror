@@ -20,6 +20,7 @@ import androidx.core.app.NotificationCompat
 import com.phonemirror.app.R
 import com.phonemirror.app.capture.FrameCapturer
 import com.phonemirror.app.control.MirrorAccessibilityService
+import com.phonemirror.app.control.ScreenBrightness
 import com.phonemirror.app.files.FileReceiver
 import com.phonemirror.app.net.ControlServer
 import com.phonemirror.app.net.DiscoveryResponder
@@ -30,7 +31,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 投屏前台服务。
- * 功能：拿录屏许可、抓画面、在局域网里等 Mac 输入验证码。投屏期间手机不自动熄屏，电脑连上后屏幕调到最暗。
+ * 功能：拿录屏许可、抓画面、在局域网里等 Mac 输入验证码。投屏期间手机不自动熄屏。屏幕亮度可以在 Mac 上用滑块调。
  * 注意：录屏许可只能用一次。手机一锁屏，系统就会收回许可，需要解锁后再点一次开始。验证码不会因此改变。
  */
 class MirrorService : Service() {
@@ -40,6 +41,8 @@ class MirrorService : Service() {
     private var capturer: FrameCapturer? = null
     private var server: ControlServer? = null
     private var discovery: DiscoveryResponder? = null
+    /** Mac 上现在定的亮度百分比。null 是没定，用手机自己的亮度。电脑一断开就回到 null。 */
+    @Volatile private var brightnessWanted: Int? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var cpuLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -106,6 +109,7 @@ class MirrorService : Service() {
         AppLog.info("------------- 开始投屏 -------------")
         getSystemService(NotificationManager::class.java).cancel(RESTART_NOTIF_ID)
         acquireLocks()
+        ScreenBrightness.restoreIfHeld(this)
         FileReceiver.clearOld(this)
         try {
             val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -136,6 +140,7 @@ class MirrorService : Service() {
                 code = code,
                 sizeProvider = { frameCapturer.realSize() },
                 files = FileReceiver(this),
+                onBrightness = { level -> onBrightnessRequested(level) },
                 onConnectionChanged = { connected -> onConnectionChanged(connected) },
             )
             val port = controlServer.start()
@@ -164,8 +169,18 @@ class MirrorService : Service() {
     }
 
     /**
-     * 电脑连上或断开时更新通知和屏幕亮度。
-     * 连上：手机屏幕调到最暗，第一次连上还会回到桌面。断开：亮度恢复。
+     * Mac 上拖了亮度滑块。记下来并马上照做。
+     * 参数 level 是 0 到 100 的百分比，null 表示恢复手机自己的亮度。
+     * 成功返回 null，调不了时返回一句给 Mac 看的提示。
+     */
+    private fun onBrightnessRequested(level: Int?): String? {
+        brightnessWanted = level
+        return ScreenBrightness.apply(this, level)
+    }
+
+    /**
+     * 电脑连上或断开时更新通知。
+     * 连上：第一次连上会回到桌面。断开：Mac 调过的亮度交还给手机。
      */
     private fun onConnectionChanged(connected: Boolean) {
         // 停止投屏时连接也会断一次，这时候不要再把通知发回来
@@ -174,17 +189,20 @@ class MirrorService : Service() {
         MirrorState.publish()
         val manager = getSystemService(NotificationManager::class.java)
         manager.notify(NOTIF_ID, buildNotification(connected))
-        MirrorAccessibilityService.dim(connected)
+        if (!connected) {
+            brightnessWanted = null
+            ScreenBrightness.apply(this, null)
+        }
         if (connected && !autoHomed) {
             autoHomed = true
             mainHandler.postDelayed({ MirrorAccessibilityService.home() }, 600)
         }
     }
 
-    /** 投屏过程中「允许电脑操作」被打开或关掉：告诉电脑，并按当前连接状态调亮度。 */
+    /** 投屏过程中「允许电脑操作」被打开或关掉：告诉电脑，并把 Mac 选的亮度补上。 */
     private fun onControlAvailabilityChanged() {
         server?.sendControl(MirrorAccessibilityService.instance != null)
-        MirrorAccessibilityService.dim(MirrorState.clientConnected)
+        ScreenBrightness.apply(this, brightnessWanted)
         MirrorState.publish()
     }
 
@@ -197,7 +215,7 @@ class MirrorService : Service() {
         if (!closed.compareAndSet(false, true)) return
         AppLog.info("------------- 停止投屏 -------------")
         MirrorAccessibilityService.onAvailabilityChanged = null
-        MirrorAccessibilityService.dim(false)
+        ScreenBrightness.apply(this, null)
         try {
             discovery?.close()
         } catch (closeError: Exception) {
@@ -270,7 +288,7 @@ class MirrorService : Service() {
             Intent(this, MirrorService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val text = if (connected) "电脑已连上，屏幕调暗是正常的。要直接用手机就点停止" else "等待电脑输入验证码"
+        val text = if (connected) "电脑已连上。屏幕很暗的话，是在 Mac 上把亮度调低了" else "等待电脑输入验证码"
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle("手镜正在投屏")

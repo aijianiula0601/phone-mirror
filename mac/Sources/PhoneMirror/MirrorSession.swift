@@ -21,6 +21,9 @@ final class MirrorSession: ObservableObject {
     @Published var canControl = true
     @Published var notice: String?
 
+    /** 记住手机屏幕亮度用的名字，界面上的滑块和这里读的是同一个。存的是 0 到 100，负数表示不管，用手机自己的亮度。 */
+    static let brightnessKey = "phoneBrightness"
+
     private let log = Logger(subsystem: "app.phonemirror.mac", category: "session")
     private let stateLock = NSLock()
     private var link: TcpLink?
@@ -130,6 +133,16 @@ final class MirrorSession: ObservableObject {
         }
     }
 
+    /**
+     把手机屏幕定在某个亮度，或者交还给手机自己管。
+     参数 percent 是 0 到 100，0 是最暗。传 nil 表示恢复手机自己的亮度。
+     注意：手机只是变暗，没有锁，Mac 上照样能操作。
+     */
+    func setBrightness(_ percent: Int?) {
+        log.info("手机屏幕亮度 \(percent.map { "\($0)%" } ?? "交还给手机", privacy: .public)")
+        send(type: Protocol.brightness, payload: Data([percent.map { UInt8(max(0, min(100, $0))) } ?? Protocol.brightnessAuto]))
+    }
+
     /** 返回、主页、最近任务或锁屏。参数 button 用 Protocol.buttonXxx。 */
     func press(_ button: UInt8) {
         send(type: Protocol.button, payload: Data([button]))
@@ -228,6 +241,10 @@ final class MirrorSession: ObservableObject {
                 }
                 log.info("------------- 已连到 \(endpoint.host, privacy: .public)，发送验证码 -------------")
                 link.send(type: Protocol.hello, payload: Data(code.utf8))
+                // 手机默认用自己的亮度，上次在这里调过的话，一连上就补上
+                if let saved = UserDefaults.standard.object(forKey: Self.brightnessKey) as? Double, saved >= 0 {
+                    link.send(type: Protocol.brightness, payload: Data([UInt8(min(100, saved))]))
+                }
                 keepAlive(link)
                 // ------------ 一直收消息，直到断开 ---------------
                 while true {

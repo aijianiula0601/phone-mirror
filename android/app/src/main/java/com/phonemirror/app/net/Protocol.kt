@@ -27,6 +27,8 @@ object Protocol {
     const val TYPE_TEXT = 12
     const val TYPE_KEY = 13
     const val TYPE_BUTTON = 14
+    /** Mac 调手机屏幕亮度。载荷 1 个字节：0 到 100 是亮度百分比，其他值表示交还给手机自己管。 */
+    const val TYPE_BRIGHTNESS = 15
     const val TYPE_FILE_BEGIN = 16
     const val TYPE_FILE_CHUNK = 17
     const val TYPE_FILE_END = 18
