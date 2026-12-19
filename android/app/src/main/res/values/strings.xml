@@ -8,11 +8,20 @@
     <string name="restricted_hint">开关是灰的，或者弹出「受限制的设置」？\n点「解除限制」→ 右上角三个点 → 允许受限制的设置 → 验证指纹或密码，然后回来再点「去打开」。\n\n右上角没有三个点：先点一次「去打开」试着开一下开关，看到提示后再回来，就有了。</string>
     <string name="open_app_info">解除限制</string>
     <string name="step2_title">第 2 步　开始投屏</string>
-    <string name="step2_hint">手机和 Mac 连同一个 Wi-Fi，点开始，在系统弹窗里允许。</string>
+    <string name="step2_hint">手机和 Mac 连同一个 Wi-Fi。点开始后先选「共享某些应用」或「共享整个屏幕」。选完就直接开始，不会再弹出系统选择页。</string>
+    <string name="share_mode_title">选择共享方式</string>
+    <string name="share_some_apps">共享某些应用</string>
+    <string name="share_whole_screen">共享整个屏幕</string>
+    <string name="share_cancel">取消</string>
     <string name="start">开始投屏</string>
     <string name="stop">停止</string>
-    <string name="accessibility_desc">允许这台 Mac 用鼠标和键盘操作手机。只有你自己点了开始投屏，并且电脑输入了验证码之后才会连上。用完可以随时关掉。</string>
-    <string name="hint">电脑连上后，手机屏幕照常亮着，不会自动锁屏。想省电或者不想让别人看到，在电脑上点「亮度」把手机屏幕调暗，电脑照样能操作。第一次调的时候，手机如果打开「修改系统设置」，把开关打开就行。\n\n手机一锁屏，系统就会停掉投屏。解锁后再点一次开始就行，验证码不变。\n\n银行、付款页面系统不让录，会是黑的。</string>
+    <string name="pick_title">选择要共享的应用</string>
+    <string name="pick_hint">可以勾选多个应用。银行相关应用不能选。至少勾一个。可以搜索，也可以点右边的字母快速找到。</string>
+    <string name="pick_search">搜索应用名字</string>
+    <string name="pick_confirm">开始共享这些应用</string>
+    <string name="pick_empty">请至少勾选一个应用</string>
+    <string name="accessibility_desc">允许这台 Mac 看手机画面，并用鼠标和键盘操作手机。只有你自己点了开始投屏，并且电脑输入了验证码之后才会连上。用完可以随时关掉。</string>
+    <string name="hint">开始投屏时可以选共享某些应用，或共享整个屏幕。共享某些应用时可以勾多个。打开没选的应用，或者银行、信用卡、银联这类应用时，电脑上是黑屏，也不能操作。\n\n电脑连上后，手机屏幕照常亮着，不会自动锁屏。想省电或者不想让别人看到，在电脑上点「亮度」把手机屏幕调暗，电脑照样能操作。第一次调的时候，手机如果打开「修改系统设置」，把开关打开就行。\n\n手机一锁屏，系统就会停掉投屏。解锁后再点一次开始就行，验证码不变。</string>
     <string name="channel_name">投屏</string>
     <string name="channel_desc">手镜正在把手机画面发给你的 Mac</string>
 </resources>
