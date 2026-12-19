@@ -25,6 +25,7 @@ class ControlServer(
     private val files: FileReceiver,
     private val onBrightness: (Int?) -> String?,
     private val onConnectionChanged: (Boolean) -> Unit,
+    private val onSessionEnded: () -> Unit,
 ) {
     private val running = AtomicBoolean(false)
     private val authed = AtomicBoolean(false)
@@ -169,7 +170,7 @@ class ControlServer(
         acceptThread?.join(1000)
     }
 
-    /** 一台接一台地等。当前这台断开后，继续等下一台，投屏本身不结束。 */
+    /** 等电脑连上来。已经连上过的电脑断开后，由上层停掉投屏，不再继续等下一台。 */
     private fun acceptLoop(server: ServerSocket) {
         while (running.get()) {
             val socket = try {
@@ -188,6 +189,7 @@ class ControlServer(
      */
     private fun handleClient(socket: Socket) {
         AppLog.info("------------- 有电脑连上来 ${socket.inetAddress?.hostAddress} -------------")
+        var sessionAuthed = false
         try {
             socket.tcpNoDelay = true
             socket.keepAlive = true
@@ -204,6 +206,7 @@ class ControlServer(
             }
             socket.soTimeout = 15000
             authed.set(true)
+            sessionAuthed = true
             onConnectionChanged(true)
             val (width, height) = sizeProvider()
             if (width > 0 && height > 0) {
@@ -230,7 +233,14 @@ class ControlServer(
                     Protocol.TYPE_SWIPE -> handleSwipe(payload)
                     Protocol.TYPE_TEXT -> handleText(payload)
                     Protocol.TYPE_KEY -> handleKey(payload)
-                    Protocol.TYPE_BUTTON -> handleButton(payload)
+                    Protocol.TYPE_BUTTON -> {
+                        handleButton(payload)
+                        // 锁屏会中断这次连接，投屏必须马上停，不能继续等电脑自己连回来
+                        if (payload.firstOrNull()?.toInt() == Protocol.BUTTON_LOCK) {
+                            AppLog.info("电脑要求锁屏，结束这次投屏")
+                            break
+                        }
+                    }
                     Protocol.TYPE_BRIGHTNESS -> handleBrightness(payload)
                     Protocol.TYPE_FILE_BEGIN -> handleFileBegin(payload)
                     Protocol.TYPE_FILE_CHUNK -> if (!refuseBank()) tell(files.chunk(payload)) else files.reset()
@@ -252,6 +262,10 @@ class ControlServer(
                 socket.close()
             } catch (error: Exception) {
                 AppLog.error("关闭电脑连接失败", error)
+            }
+            if (sessionAuthed) {
+                AppLog.info("------------- 电脑连接已结束，停止投屏 -------------")
+                onSessionEnded()
             }
         }
     }

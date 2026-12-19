@@ -67,7 +67,7 @@ struct MirrorView: View {
                 Label("锁屏", systemImage: "lock.fill")
             }
             .buttonStyle(PillButtonStyle())
-            .help("让手机锁屏。锁屏后投屏会停，解锁手机点一次「开始投屏」就能接着用")
+            .help("让手机锁屏。锁屏后投屏会马上停，要再连必须先在手机上重新开始投屏")
             Button("断开", action: session.disconnect)
                 .buttonStyle(PillButtonStyle())
         }

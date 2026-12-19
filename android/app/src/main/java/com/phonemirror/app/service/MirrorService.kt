@@ -5,7 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.net.wifi.WifiManager
@@ -48,6 +51,15 @@ class MirrorService : Service() {
     private var autoHomed = false
     /** 这次是不是要共享整个屏幕。 */
     private var shareAll = false
+    /** 手机锁屏时立刻停掉投屏，避免电脑在锁屏后还能自己连回来。 */
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != Intent.ACTION_SCREEN_OFF) return
+            AppLog.info("------------- 手机锁屏，停止投屏 -------------")
+            shutdown("手机已锁屏，请重新开始投屏")
+        }
+    }
+    private var screenOffRegistered = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -134,7 +146,9 @@ class MirrorService : Service() {
                 files = FileReceiver(this),
                 onBrightness = { level -> onBrightnessRequested(level) },
                 onConnectionChanged = { connected -> onConnectionChanged(connected) },
+                onSessionEnded = { mainHandler.post { shutdown("电脑已断开，请在手机上重新开始投屏") } },
             )
+            registerScreenOff()
             val port = controlServer.start()
             server = controlServer
             MirrorState.port = port
@@ -163,7 +177,7 @@ class MirrorService : Service() {
 
     /**
      * 电脑连上或断开时更新通知。
-     * 连上：共享整个屏幕时回到桌面，只共享某些应用时打开其中一个。断开：Mac 调过的亮度交还给手机。
+     * 连上：共享整个屏幕时回到桌面，只共享某些应用时打开其中一个。断开：交还亮度，并停掉投屏。
      */
     private fun onConnectionChanged(connected: Boolean) {
         // 停止投屏时连接也会断一次，这时候不要再把通知发回来
@@ -175,6 +189,7 @@ class MirrorService : Service() {
         if (!connected) {
             brightnessWanted = null
             ScreenBrightness.apply(this, null)
+            return
         }
         if (connected && !autoHomed) {
             autoHomed = true
@@ -182,6 +197,29 @@ class MirrorService : Service() {
                 if (BankGuard.firstShared() == null) MirrorAccessibilityService.home() else openSharedApp()
             }, 600)
         }
+    }
+
+    /** 开始听锁屏。锁屏后必须停掉投屏，不能继续等电脑重连。 */
+    private fun registerScreenOff() {
+        if (screenOffRegistered) return
+        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(screenOffReceiver, filter, RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(screenOffReceiver, filter)
+        }
+        screenOffRegistered = true
+    }
+
+    /** 停止听锁屏。没登记过就跳过。 */
+    private fun unregisterScreenOff() {
+        if (!screenOffRegistered) return
+        try {
+            unregisterReceiver(screenOffReceiver)
+        } catch (error: Exception) {
+            AppLog.error("取消锁屏监听失败", error)
+        }
+        screenOffRegistered = false
     }
 
     /** 打开这次共享名单里的第一个应用，免得电脑一直对着桌面黑屏。打不开就保持现状。 */
@@ -213,6 +251,7 @@ class MirrorService : Service() {
         if (!closed.compareAndSet(false, true)) return
         AppLog.info("------------- 停止投屏 -------------")
         MirrorAccessibilityService.onAvailabilityChanged = null
+        unregisterScreenOff()
         BankGuard.reset()
         ScreenBrightness.apply(this, null)
         try {

@@ -53,7 +53,7 @@ final class MirrorSession: ObservableObject {
         }
     }
 
-    /** 主动断开，也不再自动重连。手机上的投屏还在，之后用同一个验证码还能连。 */
+    /** 主动断开，也不再自动重连。手机上的投屏会跟着停，要再连必须先在手机上重新开始。 */
     func disconnect() {
         _ = restart()
         phase = .idle
@@ -225,11 +225,13 @@ final class MirrorSession: ObservableObject {
     }
 
     /**
-     一轮连接的后台主循环：找手机、连上、收消息，断了等 2 秒再来。
+     一轮连接的后台主循环：找手机、连上、收消息。
+     还没连上时可以重试，方便等手机开始投屏。一旦连上后再断开，就停下来，必须先在手机上重新开始投屏。
      参数 generation 是这一轮的代号。用户点了断开或重新连接，这个循环就自己退出。
      注意：手机明确拒绝（比如验证码不对）时不再重试，回到输入页。
      */
     private func run(code: String, manualHost: String, generation: Int) {
+        var reachedPhone = false
         while isCurrent(generation) {
             do {
                 // ------------ 找到手机并连上 ---------------
@@ -249,6 +251,7 @@ final class MirrorSession: ObservableObject {
                 // ------------ 一直收消息，直到断开 ---------------
                 while true {
                     let (type, payload) = try link.receive()
+                    if type == Protocol.screen { reachedPhone = true }
                     try handle(type: type, payload: payload, generation: generation)
                 }
             } catch LinkError.rejected(let message) {
@@ -261,13 +264,22 @@ final class MirrorSession: ObservableObject {
                 return
             } catch {
                 let reason = error.localizedDescription
-                log.error("连接中断 \(reason, privacy: .public)，2 秒后重试")
                 dropLink(generation)
+                if reachedPhone {
+                    log.error("连接中断 \(reason, privacy: .public)，等手机重新开始投屏")
+                    update(generation) {
+                        _ = self.restart()
+                        self.phase = .idle
+                        self.status = "连接已断开。请在手机上重新开始投屏，再点连接。"
+                    }
+                    return
+                }
+                log.error("还没连上 \(reason, privacy: .public)，2 秒后重试")
                 update(generation) {
                     self.phase = .connecting
                     self.frame = nil
                     self.notice = nil
-                    self.status = "\(reason)，正在重连…"
+                    self.status = "\(reason)，正在重试…"
                 }
             }
             Thread.sleep(forTimeInterval: 2)
