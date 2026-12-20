@@ -40,6 +40,9 @@ class MirrorAccessibilityService : AccessibilityService() {
     @Volatile
     private var alive = false
     private var brightnessView: View? = null
+    /** 仅记系统标记的密码输入焦点，不读取密码文本。给截图、键盘和手势共用。 */
+    @Volatile var passwordFocused = false
+        private set
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -65,13 +68,14 @@ class MirrorAccessibilityService : AccessibilityService() {
      * 注意：0% 也要留一点亮度。写成 0 时，三星会直接关屏，Mac 一连上就会断开。荣耀不能走这条路，外面会拦住。
      */
     private fun applyOverlayBrightness(level: Int?) {
-        val manager = getSystemService(WINDOW_SERVICE) as WindowManager
+        if (level != null && (!alive || instance !== this)) return
         val current = brightnessView
         try {
+            val manager = getSystemService(WINDOW_SERVICE) as WindowManager
             if (level == null) {
                 if (current != null) {
-                    manager.removeView(current)
                     brightnessView = null
+                    manager.removeView(current)
                     AppLog.info("------------- 窗口亮度已撤掉 -------------")
                 }
                 return
@@ -86,13 +90,20 @@ class MirrorAccessibilityService : AccessibilityService() {
                 PixelFormat.TRANSLUCENT,
             ).apply { gravity = Gravity.TOP or Gravity.START }
             // 0% 也留 0.02，看起来接近黑屏。BRIGHTNESS_OVERRIDE_OFF 就是 0，三星会关屏
-            params.screenBrightness = if (level <= 0) 0.02f else (level.coerceAtMost(100) / 100f)
+            params.screenBrightness = level.coerceIn(2, 100) / 100f
             if (current == null) {
                 val view = View(this)
                 manager.addView(view, params)
                 brightnessView = view
                 view.postDelayed({
-                    if (brightnessView === view) manager.updateViewLayout(view, view.layoutParams)
+                    // 系统可能在两次刷新间撤走窗口；延迟回调单独处理异常，避免整个进程退出。
+                    if (alive && brightnessView === view && view.isAttachedToWindow) {
+                        try {
+                            manager.updateViewLayout(view, view.layoutParams)
+                        } catch (error: RuntimeException) {
+                            AppLog.error("系统已无法刷新亮度窗口", error)
+                        }
+                    }
                 }, 250)
             } else {
                 manager.updateViewLayout(current, params)
@@ -109,13 +120,18 @@ class MirrorAccessibilityService : AccessibilityService() {
      */
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val type = event?.eventType ?: return
-        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            type != AccessibilityEvent.TYPE_WINDOWS_CHANGED
-        ) {
-            return
+        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && type != AccessibilityEvent.TYPE_WINDOWS_CHANGED &&
+            type != AccessibilityEvent.TYPE_VIEW_FOCUSED && type != AccessibilityEvent.TYPE_VIEW_CLICKED) return
+        passwordFocused = try {
+            (type == AccessibilityEvent.TYPE_VIEW_FOCUSED && event.isPassword) ||
+                rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.isPassword == true
+        } catch (error: RuntimeException) {
+            AppLog.error("无法确认输入焦点的隐私状态", error)
+            true
         }
         BankGuard.onForeground(event.packageName?.toString())
         BankGuard.syncFromAccessibility()
+        onWindowChanged?.invoke()
     }
 
     override fun onInterrupt() = Unit
@@ -126,11 +142,12 @@ class MirrorAccessibilityService : AccessibilityService() {
      * 注意：不要在主线程里调用，否则会卡住。
      */
     private fun runOnMain(block: () -> String?): String? {
+        val token = inputSession?.invoke() ?: return "当前连接已结束或需要解锁"
         val box = AtomicReference<String?>(null)
         val latch = CountDownLatch(1)
         mainHandler.post {
             try {
-                box.set(block())
+                box.set(if (inputSession?.invoke() === token && !BankGuard.blocked()) block() else "当前画面不能操作")
             } catch (error: Exception) {
                 AppLog.error("执行手机操作失败", error)
                 box.set("这次操作失败了")
@@ -406,6 +423,17 @@ class MirrorAccessibilityService : AccessibilityService() {
         @Volatile
         var instance: MirrorAccessibilityService? = null
 
+        /** 投屏服务提供的实时检查。延迟到主线程的输入执行前还要确认手机仍已解锁、连接仍获授权。 */
+        @Volatile var onWindowChanged: (() -> Unit)? = null
+        @Volatile var inputSession: (() -> Any?)? = null
+
+        /** 延迟执行参数 action 指定的手势。返回拒绝提示或 null；新电脑接入后，旧连接的手势直接丢弃。 */
+        private fun postInput(action: () -> Unit): String? {
+            val token = inputSession?.invoke() ?: return "当前连接已结束或需要解锁"
+            mainHandler.post { if (inputSession?.invoke() === token && !BankGuard.blocked()) action() }
+            return null
+        }
+
         /** 辅助功能被打开或关掉时通知投屏服务。只在投屏过程中有人听。 */
         @Volatile
         var onAvailabilityChanged: (() -> Unit)? = null
@@ -440,16 +468,14 @@ class MirrorAccessibilityService : AccessibilityService() {
         fun tap(x: Float, y: Float): String? {
             if (BankGuard.blocked()) return BankGuard.refuseMessage()
             val service = instance ?: return DISABLED
-            mainHandler.post { service.performTap(x, y) }
-            return null
+            return postInput { service.performTap(x, y) }
         }
 
         /** 滑动。坐标都是 0 到 1。 */
         fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Int): String? {
             if (BankGuard.blocked()) return BankGuard.refuseMessage()
             val service = instance ?: return DISABLED
-            mainHandler.post { service.performSwipe(x1, y1, x2, y2, durationMs) }
-            return null
+            return postInput { service.performSwipe(x1, y1, x2, y2, durationMs) }
         }
 
         /**
@@ -516,14 +542,14 @@ class MirrorAccessibilityService : AccessibilityService() {
             return instance?.rootInActiveWindow?.packageName?.toString()
         }
 
-        /** 返回、主页、最近任务或锁屏。参数 code 用 Protocol 里的 BUTTON 常量。 */
+        /** 返回、主页、最近任务或锁屏。code 来自 BUTTON 常量；系统锁屏后仍保留电脑连接，返回错误提示或 null。 */
         fun button(code: Int): String? {
             if (BankGuard.blocked()) return BankGuard.refuseMessage()
             val service = instance ?: return DISABLED
             if (code == Protocol.BUTTON_LOCK && Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
                 return "这台手机的系统太旧，不能从电脑锁屏"
             }
-            mainHandler.post {
+            return postInput {
                 when (code) {
                     Protocol.BUTTON_BACK -> service.performGlobalAction(GLOBAL_ACTION_BACK)
                     Protocol.BUTTON_HOME -> service.performGlobalAction(GLOBAL_ACTION_HOME)
@@ -531,7 +557,6 @@ class MirrorAccessibilityService : AccessibilityService() {
                     Protocol.BUTTON_LOCK -> service.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
                 }
             }
-            return null
         }
 
         /** 回到桌面。第一次连上时用，避免验证码一直占着画面。 */

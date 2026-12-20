@@ -1,5 +1,6 @@
 package com.phonemirror.app.service
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -11,12 +12,17 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.database.ContentObserver
+import android.hardware.display.DisplayManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
+import android.provider.Settings
+import android.view.Display
 import androidx.core.app.NotificationCompat
 import com.phonemirror.app.R
 import com.phonemirror.app.capture.ScreenshotCapturer
@@ -24,6 +30,7 @@ import com.phonemirror.app.control.MirrorAccessibilityService
 import com.phonemirror.app.control.ScreenBrightness
 import com.phonemirror.app.files.FileReceiver
 import com.phonemirror.app.net.ControlServer
+import com.phonemirror.app.net.DisplayStatus
 import com.phonemirror.app.net.DiscoveryResponder
 import com.phonemirror.app.net.NetAddresses
 import com.phonemirror.app.privacy.BankGuard
@@ -33,14 +40,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 投屏前台服务。
- * 功能：拿录屏许可、抓画面、在局域网里等 Mac 输入验证码。投屏期间手机不自动熄屏。屏幕亮度可以在 Mac 上用滑块调。
- * 注意：录屏许可只能用一次。手机一锁屏，系统就会收回许可，需要解锁后再点一次开始。验证码不会因此改变。
+ * 功能：用户手动开始后，在局域网内验证 Mac 并共享已授权的手机画面。
+ * 注意：锁屏、通话只改变可见内容和操作权限；只有电脑主动离开才进入限时重新配对。
  */
 class MirrorService : Service() {
     private val closed = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var capturer: ScreenshotCapturer? = null
-    private var server: ControlServer? = null
+    @Volatile private var server: ControlServer? = null
     private var discovery: DiscoveryResponder? = null
     /** Mac 上现在定的亮度百分比。null 是没定，用手机自己的亮度。电脑一断开就回到 null。 */
     @Volatile private var brightnessWanted: Int? = null
@@ -51,23 +58,49 @@ class MirrorService : Service() {
     private var autoHomed = false
     /** 这次是不是要共享整个屏幕。 */
     private var shareAll = false
-    /** 手机锁屏时停掉投屏，避免电脑在锁屏后还能自己连回来。亮度调到最低时屏幕可能闪一下，要再确认一次。 */
+    private val power by lazy { getSystemService(PowerManager::class.java) }
+    private val displays by lazy { getSystemService(DisplayManager::class.java) }
+    @Volatile private var displayOn = false
+    private val keyguard by lazy { getSystemService(KeyguardManager::class.java) }
+    @Volatile private var window = ReconnectWindow(SystemClock::elapsedRealtime)
+    private var stopSettingsListener: (() -> Unit)? = null
+    private val checkDeadline = Runnable { updateSession() }
+
+    /** 监听熄屏、亮屏和解锁。广播只是重新检查的信号，真正的锁屏以系统键盘锁状态为准。 */
     private val screenOffReceiver = object : BroadcastReceiver() {
+        /** 参数 context、intent 为系统广播，无返回值；使正在编码的旧帧失效。 */
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action != Intent.ACTION_SCREEN_OFF) return
-            AppLog.info("------------- 手机屏幕灭了，确认是不是锁屏 -------------")
-            mainHandler.postDelayed({
-                if (closed.get()) return@postDelayed
-                val interactive = (getSystemService(POWER_SERVICE) as PowerManager).isInteractive
-                if (interactive) {
-                    AppLog.info("屏幕还亮着，继续投屏")
-                    return@postDelayed
-                }
-                AppLog.info("------------- 手机锁屏，停止投屏 -------------")
-                shutdown("手机已锁屏，请重新开始投屏")
-            }, 800)
+            refreshDisplay()
         }
     }
+    /** 贴耳熄屏有时只会改变显示器状态，不发送熄屏广播；只监视用于截屏的主显示器。 */
+    private val displayListener = object : DisplayManager.DisplayListener {
+        /** 主显示器出现时读取状态；参数 displayId 是系统分配的编号，无返回值。 */
+        override fun onDisplayAdded(displayId: Int) = onDisplayChanged(displayId)
+
+        /** 主显示器移除后立即停止向电脑发送画面。参数 displayId 为被移除的显示器。 */
+        override fun onDisplayRemoved(displayId: Int) = onDisplayChanged(displayId)
+
+        /** 参数 displayId 为发生变化的显示器；只在主屏亮灭变化时丢弃旧截图。 */
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY || closed.get()) return
+            val on = displays.getDisplay(displayId)?.state == Display.STATE_ON
+            if (on == displayOn) return
+            displayOn = on
+            refreshDisplay()
+        }
+    }
+
+    /** 主动撤销辅助功能会立即结束本轮授权；系统短暂重绑且设置仍开启时可继续等待。 */
+    private val accessObserver = object : ContentObserver(mainHandler) {
+        /** 参数 selfChange 来自系统设置通知；只检查本应用的授权状态。 */
+        override fun onChange(selfChange: Boolean) {
+            if (!closed.get() && !MirrorAccessibilityService.isEnabled(this@MirrorService)) {
+                shutdown("手机已关闭「允许电脑操作」，投屏已停止")
+            }
+        }
+    }
+
     private var screenOffRegistered = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -120,10 +153,18 @@ class MirrorService : Service() {
         // ------------ 取出固定验证码并开始投屏 ---------------
         val code = CodeStore.code(this)
         closed.set(false)
+        val session = ReconnectWindow(SystemClock::elapsedRealtime)
+        window = session
+        stopSettingsListener = ReconnectSettings.listen(this) {
+            session.configure(ReconnectSettings.minutes(this))
+            updateSession()
+        }
+        session.configure(ReconnectSettings.minutes(this))
         autoHomed = false
         MirrorState.running = true
         MirrorState.host = host
         MirrorState.port = 0
+        MirrorState.reconnectDeadlineElapsed = 0
         MirrorState.clientConnected = false
         MirrorState.lastError = ""
         MirrorState.publish()
@@ -138,10 +179,12 @@ class MirrorService : Service() {
         try {
             val frameCapturer = ScreenshotCapturer(
                 context = this,
-                onFrame = { jpeg ->
+                captureEpoch = { server?.captureEpoch() },
+                onFrame = { token, jpeg ->
                     BankGuard.syncFromAccessibility()
-                    server?.offerFrame(jpeg)
+                    server?.offerFrame(token, jpeg)
                 },
+                onUnavailable = { token -> server?.captureFailed(token) },
                 onSizeChanged = { width, height -> server?.sendScreen(width, height) },
             )
             capturer = frameCapturer
@@ -154,15 +197,42 @@ class MirrorService : Service() {
                 sizeProvider = { frameCapturer.realSize() },
                 files = FileReceiver(this),
                 onBrightness = { level -> onBrightnessRequested(level) },
-                onConnectionChanged = { connected -> onConnectionChanged(connected) },
-                onSessionEnded = { mainHandler.post { shutdown("电脑已断开，请在手机上重新开始投屏") } },
+                authorize = { resume, prepare, connectionOpen ->
+                    // 检查解锁状态与登记连接须为同一操作，避免旧握手清掉锁屏时刚开始的倒计时。
+                    synchronized(session) {
+                        when {
+                            closed.get() || !connectionOpen() || !session.available() -> session.endReason ?: "连接已结束"
+                            !session.recovering && !screenUnlocked() -> "请先在手机上亮屏并解锁，再连接"
+                            !session.recovering && MirrorAccessibilityService.instance == null -> "请在手机上打开「允许电脑操作」"
+                            prepare -> if (session.propose()) null else "已有投屏会话，请从原电脑恢复"
+                            !session.connect(resume) -> session.endReason ?: "原连接凭证不匹配，请在手机上重新开始投屏"
+                            else -> {
+                                mainHandler.post { if (window === session) updateSession() }
+                                null
+                            }
+                        }
+                    }
+                },
+                sessionInfo = session::sessionInfo,
+                displayStatus = { if (session.connected) screenStatus() else DisplayStatus.NO_ACCESS },
+                onSessionEnded = { intentional ->
+                    session.waitForReconnect("电脑已主动断开，请在手机上重新开始投屏", intentional)
+                    AppLog.info(if (intentional) "电脑已主动断开" else "网络中断，等待原电脑恢复会话")
+                    if (window === session && !closed.get()) {
+                        brightnessWanted = null
+                        ScreenBrightness.apply(this, null)
+                        mainHandler.post { if (window === session) updateSession() }
+                    }
+                },
             )
+            MirrorAccessibilityService.inputSession = controlServer::inputSession
+            MirrorAccessibilityService.onWindowChanged = ::refreshDisplay
             registerScreenOff()
             val port = controlServer.start()
             server = controlServer
             MirrorState.port = port
             MirrorState.publish()
-            val responder = DiscoveryResponder(code) { controlServer.port }
+            val responder = DiscoveryResponder(code) { if (session.available()) controlServer.port else 0 }
             responder.start()
             discovery = responder
             MirrorAccessibilityService.onAvailabilityChanged = { onControlAvailabilityChanged() }
@@ -184,39 +254,87 @@ class MirrorService : Service() {
         return ScreenBrightness.apply(this, level)
     }
 
-    /**
-     * 电脑连上或断开时更新通知。
-     * 连上：共享整个屏幕时回到桌面，只共享某些应用时打开其中一个。断开：交还亮度，并停掉投屏。
-     */
-    private fun onConnectionChanged(connected: Boolean) {
-        // 停止投屏时连接也会断一次，这时候不要再把通知发回来
+    /** 检查设备能否出画面和接受命令。无参数，只有手机亮屏且系统锁屏已解除时返回 true。 */
+    private fun screenUnlocked(): Boolean = displayOn && power.isInteractive && !keyguard.isKeyguardLocked && !keyguard.isDeviceLocked
+
+    /** 亮灭屏、解锁和窗口变化后更新共享状态；已连接且本机解锁才恢复亮屏锁，不唤醒或切换手机应用。 */
+    private fun refreshDisplay() {
         if (closed.get()) return
-        MirrorState.clientConnected = connected
-        MirrorState.publish()
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(NOTIF_ID, buildNotification(connected))
-        if (!connected) {
-            brightnessWanted = null
-            ScreenBrightness.apply(this, null)
-            return
-        }
-        if (connected && !autoHomed) {
-            autoHomed = true
-            mainHandler.postDelayed({
-                if (BankGuard.firstShared() == null) MirrorAccessibilityService.home() else openSharedApp()
-            }, 600)
+        server?.refreshPrivacy()
+        if (!window.connected) return
+        val lock = wakeLock ?: return
+        if (screenUnlocked()) {
+            if (!lock.isHeld) lock.acquire()
+        } else if (lock.isHeld) {
+            lock.release()
         }
     }
 
-    /** 开始听锁屏。锁屏后必须停掉投屏，不能继续等电脑重连。 */
+    /** 返回手机此刻的显示和输入权限。系统安全锁、密码输入和指定应用外的内容只显示暂停原因。 */
+    private fun screenStatus(): DisplayStatus {
+        if (!displayOn || !power.isInteractive) return DisplayStatus.SCREEN_OFF
+        val access = MirrorAccessibilityService.instance ?: return DisplayStatus.NO_ACCESS
+        if (keyguard.isKeyguardLocked || keyguard.isDeviceLocked) {
+            if (!shareAll) return DisplayStatus.APP_LOCK
+            if (keyguard.isKeyguardSecure || keyguard.isDeviceLocked) return DisplayStatus.SECURE_LOCK
+            if (BankGuard.blocked()) return DisplayStatus.PRIVATE_APP
+            return if (access.passwordFocused) DisplayStatus.PASSWORD else DisplayStatus.READ_ONLY_LOCK
+        }
+        if (BankGuard.blocked()) return DisplayStatus.PRIVATE_APP
+        return if (access.passwordFocused) DisplayStatus.PASSWORD else DisplayStatus.LIVE
+    }
+
+    /** 在主线程发布连接或等待状态并按单调时钟安排到期。过期、设置关闭或手动停止后不能再授权。 */
+    private fun updateSession() {
+        mainHandler.removeCallbacks(checkDeadline)
+        if (closed.get()) return
+        if (!window.available()) {
+            // 重连时限结束属于正常停止，页面只需恢复按钮；协议仍向电脑返回具体结束原因。
+            shutdown()
+            return
+        }
+        val connected = window.connected
+        val deadline = window.deadline
+        MirrorState.clientConnected = connected
+        MirrorState.reconnectDeadlineElapsed = deadline
+        MirrorState.publish()
+        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(connected))
+        if (deadline > 0 || window.recovering) {
+            releaseQuietly { wakeLock?.let { if (it.isHeld) it.release() } }
+            if (deadline > 0) {
+                val remaining = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0)
+                AppLog.info("------------- 主动断开，等待电脑重连 ${remaining / 1000} 秒 -------------")
+                mainHandler.postDelayed(checkDeadline, remaining)
+            }
+        } else if (connected && screenUnlocked()) {
+            wakeLock?.let { if (!it.isHeld) it.acquire() }
+            if (!autoHomed) {
+                autoHomed = true
+                mainHandler.postDelayed({
+                    if (!closed.get() && window.connected && screenUnlocked() && MirrorAccessibilityService.foregroundPackage() == packageName) {
+                        if (BankGuard.firstShared() == null) MirrorAccessibilityService.home() else openSharedApp()
+                    }
+                }, 600)
+            }
+        }
+    }
+
+    /** 登记系统熄屏、亮屏和解锁广播；同一次服务只登记一次。 */
     private fun registerScreenOff() {
         if (screenOffRegistered) return
-        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF).apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(screenOffReceiver, filter, RECEIVER_NOT_EXPORTED)
         } else {
             registerReceiver(screenOffReceiver, filter)
         }
+        displays.registerDisplayListener(displayListener, mainHandler)
+        displayOn = displays.getDisplay(Display.DEFAULT_DISPLAY)?.state == Display.STATE_ON
+        contentResolver.registerContentObserver(Settings.Secure.getUriFor(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES), false, accessObserver)
+        contentResolver.registerContentObserver(Settings.Secure.getUriFor(Settings.Secure.ACCESSIBILITY_ENABLED), false, accessObserver)
         screenOffRegistered = true
     }
 
@@ -224,6 +342,8 @@ class MirrorService : Service() {
     private fun unregisterScreenOff() {
         if (!screenOffRegistered) return
         try {
+            contentResolver.unregisterContentObserver(accessObserver)
+            displays.unregisterDisplayListener(displayListener)
             unregisterReceiver(screenOffReceiver)
         } catch (error: Exception) {
             AppLog.error("取消锁屏监听失败", error)
@@ -246,7 +366,12 @@ class MirrorService : Service() {
 
     /** 投屏过程中「允许电脑操作」被打开或关掉：告诉电脑，并把 Mac 选的亮度补上。 */
     private fun onControlAvailabilityChanged() {
+        if (MirrorAccessibilityService.instance == null && !MirrorAccessibilityService.isEnabled(this)) {
+            shutdown("手机已关闭「允许电脑操作」，投屏已停止")
+            return
+        }
         server?.sendControl(MirrorAccessibilityService.instance != null)
+        server?.refreshPrivacy()
         ScreenBrightness.apply(this, brightnessWanted)
         MirrorState.publish()
     }
@@ -259,8 +384,15 @@ class MirrorService : Service() {
     private fun shutdown(error: String = "", offerRestart: Boolean = false) {
         if (!closed.compareAndSet(false, true)) return
         AppLog.info("------------- 停止投屏 -------------")
+        MirrorAccessibilityService.onWindowChanged = null
+        MirrorAccessibilityService.inputSession = null
         MirrorAccessibilityService.onAvailabilityChanged = null
         unregisterScreenOff()
+        window.stop(error)
+        stopSettingsListener?.invoke()
+        stopSettingsListener = null
+        mainHandler.removeCallbacksAndMessages(null)
+        BankGuard.onChanged = null
         BankGuard.reset()
         ScreenBrightness.apply(this, null)
         try {
@@ -270,7 +402,7 @@ class MirrorService : Service() {
         }
         discovery = null
         try {
-            server?.close()
+            server?.close(window.endReason.orEmpty().ifBlank { "手机已停止投屏，请在手机上重新开始" })
         } catch (closeError: Exception) {
             AppLog.error("停止连接失败", closeError)
         }
@@ -329,7 +461,12 @@ class MirrorService : Service() {
             Intent(this, MirrorService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val text = if (connected) "电脑已连上。屏幕很暗的话，是在 Mac 上把亮度调低了" else "等待电脑输入验证码"
+        val text = when {
+            connected -> "电脑已连上。屏幕很暗的话，是在 Mac 上把亮度调低了"
+            window.recovering -> "网络中断，正在等待原电脑自动恢复"
+            window.deadline > 0 -> "限时等待电脑重连，点「停止」可立即结束"
+            else -> "等待电脑输入验证码"
+        }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle("手镜正在投屏")
@@ -368,7 +505,7 @@ class MirrorService : Service() {
         try {
             val power = getSystemService(POWER_SERVICE) as PowerManager
             val screen = power.newWakeLock(
-                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE,
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK,
                 "phonemirror:screen",
             )
             screen.setReferenceCounted(false)

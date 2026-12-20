@@ -1,5 +1,6 @@
 package com.phonemirror.app.net
 
+import android.os.SystemClock
 import com.phonemirror.app.control.MirrorAccessibilityService
 import com.phonemirror.app.files.FileReceiver
 import com.phonemirror.app.privacy.BankGuard
@@ -10,8 +11,11 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -24,20 +28,30 @@ class ControlServer(
     private val sizeProvider: () -> Pair<Int, Int>,
     private val files: FileReceiver,
     private val onBrightness: (Int?) -> String?,
-    private val onConnectionChanged: (Boolean) -> Unit,
-    private val onSessionEnded: () -> Unit,
+    private val authorize: (resume: String?, prepare: Boolean, connectionOpen: () -> Boolean) -> String?,
+    private val sessionInfo: () -> String?,
+    private val displayStatus: () -> DisplayStatus,
+    private val onSessionEnded: (intentional: Boolean) -> Unit,
 ) {
     private val running = AtomicBoolean(false)
-    private val authed = AtomicBoolean(false)
-    /** 正在接待一台电脑。第二台连上来时直接拒掉，避免把已经连上的那台挤掉。 */
-    private val serving = AtomicBoolean(false)
-    private val latestFrame = AtomicReference<ByteArray?>(null)
+    private val client = AtomicReference<Socket?>(null)
+    private val epoch = AtomicLong(0)
     private val writer = Executors.newSingleThreadExecutor()
     private var serverSocket: ServerSocket? = null
-    private var clientSocket: Socket? = null
-    @Volatile private var clientOutput: DataOutputStream? = null
-    @Volatile private var lastFrame: ByteArray? = null
-    @Volatile private var lastControl: Boolean? = null
+    @Volatile private var active: Peer? = null
+
+    /** 一条已接受的 TCP 连接。参数 socket 专属本次握手；发送队列和待发画面不能串到下一台电脑。 */
+    private class Peer(val socket: Socket) {
+        val output = DataOutputStream(socket.getOutputStream())
+        val latest = AtomicReference<ByteArray?>(null)
+        val draining = AtomicBoolean(false)
+        val pongPending = AtomicBoolean(false)
+        @Volatile var lastControl: Boolean? = null
+        var lastStatus: DisplayStatus? = null
+        var policy: DisplayStatus? = null
+        @Volatile var captureFailed = false
+    }
+
     private var acceptThread: Thread? = null
     private var failures = 0
     private var lockedUntil = 0L
@@ -87,82 +101,139 @@ class ControlServer(
      * 参数 width、height 是旋转之后的宽高。
      */
     fun sendScreen(width: Int, height: Int) {
-        if (!authed.get() || width <= 0 || height <= 0) return
-        try {
-            writer.execute { writeMessage(Protocol.TYPE_SCREEN, Protocol.screenPayload(width, height)) }
-        } catch (error: Exception) {
-            AppLog.error("发送屏幕尺寸失败", error)
-        }
+        val peer = active ?: return
+        if (width > 0 && height > 0) queue { writeMessage(Protocol.TYPE_SCREEN, Protocol.screenPayload(width, height), peer) }
     }
 
-    /**
-     * 告诉电脑现在能不能操作这台手机。状态没变就不重复发。
-     * 参数 canControl 为 true 表示手机上已经允许电脑操作。
-     */
+    /** 发布控制权限。参数 canControl 是辅助服务状态；只发给当前认证的电脑。 */
     fun sendControl(canControl: Boolean) {
-        if (!authed.get() || lastControl == canControl) return
-        lastControl = canControl
-        try {
-            writer.execute { writeMessage(Protocol.TYPE_CONTROL, byteArrayOf(if (canControl) 1 else 0)) }
-        } catch (error: Exception) {
-            AppLog.error("发送控制状态失败", error)
+        val peer = active ?: return
+        if (peer.lastControl == canControl) return
+        peer.lastControl = canControl
+        queue { writeMessage(Protocol.TYPE_CONTROL, byteArrayOf(if (canControl) 1 else 0), peer) }
+    }
+
+    /** 取得当前允许操作的连接标识。无参数；无权限时返回 null，主线程据此丢弃上次连接留下的手势。 */
+    fun inputSession(): Any? = active?.takeIf { !it.socket.isClosed && displayStatus() == DisplayStatus.LIVE && !it.captureFailed }
+
+    /** 获取本次截图的会话编号；没有可共享的已认证会话时返回 null，避免后台空转。 */
+    fun captureEpoch(): Long? {
+        val peer = active ?: return null
+        synchronized(peer) {
+            val policy = syncPolicy(peer)
+            return if (policy.mode != 1) epoch.get() else null
         }
     }
 
-    /**
-     * 放入最新一帧画面。旧的还没发出去就丢掉，避免越积越延迟。
-     * 参数 jpeg 是一帧完整 JPEG。验证码没通过时只留着，不发。
-     */
-    fun offerFrame(jpeg: ByteArray) {
-        lastFrame = jpeg
-        if (!authed.get() || !running.get()) return
-        latestFrame.set(visibleFrame(jpeg))
-        try {
-            writer.execute { drainFrames() }
-        } catch (error: Exception) {
-            AppLog.error("画面发送队列已关闭", error)
+    /** 发布刚截的 JPEG。参数 token 对应发起截图时的会话，策略变化或断开后不再发送它。 */
+    fun offerFrame(token: Long, jpeg: ByteArray) {
+        val peer = active ?: return
+        synchronized(peer) {
+            val policy = syncPolicy(peer)
+            if (token != epoch.get() || policy.mode == 1) return
+            peer.captureFailed = false
+            publishStatus(peer, policy)
+            peer.latest.set(jpeg)
+            scheduleFrame(peer)
         }
     }
 
-    /**
-     * 当前应用不能共享时，马上换电脑上看到的画面。
-     * 挡住就发黑屏。放开就把刚才留下的真实画面补回去，免得屏幕不动时一直黑着。
-     */
+    /** 截图被系统拒绝或失效时清除上一帧；参数 token 用来排除旧回调，捕获线程继续重试。 */
+    fun captureFailed(token: Long) {
+        val peer = active ?: return
+        synchronized(peer) {
+            val policy = syncPolicy(peer)
+            if (token != epoch.get() || policy.mode == 1) return
+            peer.captureFailed = true
+            publishStatus(peer, DisplayStatus.CAPTURE_FAILED)
+        }
+    }
+
+    /** 显示器、锁屏或应用共享范围有变化时立即更新当前连接，心跳和连接本身继续。 */
     fun refreshPrivacy() {
-        if (!authed.get() || !running.get()) return
-        val real = lastFrame
-        val frame = if (BankGuard.blocked()) BankGuard.blackJpeg() else real ?: return
-        latestFrame.set(frame)
-        try {
-            writer.execute { drainFrames() }
-        } catch (error: Exception) {
-            AppLog.error("刷新隐私画面失败", error)
+        val peer = active ?: return
+        synchronized(peer) { syncPolicy(peer) }
+    }
+
+    /** 将参数 peer 的系统共享策略与最新状态对齐。调用方持有 peer 锁；变化时丢弃在途旧截图。 */
+    private fun syncPolicy(peer: Peer): DisplayStatus {
+        val policy = displayStatus()
+        if (peer.policy != policy) {
+            epoch.incrementAndGet()
+            peer.policy = policy
+            peer.latest.set(null)
+            peer.captureFailed = false
+            // 切换共享状态后先清掉旧帧，等新帧到达才显示可共享或只读。
+            publishStatus(peer, if (policy.mode == 1) policy else DisplayStatus.WAITING_FRAME)
         }
-        if (BankGuard.blocked()) tell(BankGuard.refuseMessage())
+        return policy
     }
 
-    /** 当前应用不能共享时给电脑黑屏，否则给真实画面。 */
-    private fun visibleFrame(jpeg: ByteArray): ByteArray {
-        return if (BankGuard.blocked()) BankGuard.blackJpeg() else jpeg
+    /** 把参数 status 的持续状态发给 peer；暂停时一并发黑帧，让旧版电脑也清掉上一张画面。 */
+    private fun publishStatus(peer: Peer, status: DisplayStatus) {
+        if (peer.lastStatus == status) return
+        peer.lastStatus = status
+        val payload = byteArrayOf(status.mode.toByte()) + status.reason.toByteArray(Charsets.UTF_8)
+        queue { writeMessage(Protocol.TYPE_DISPLAY, payload, peer) }
+        if (status.mode == 1) {
+            peer.latest.set(BankGuard.blackJpeg())
+            scheduleFrame(peer)
+        }
     }
 
-    /** 从队列里把最新画面写进当前连接。没有连接或没有新画面就返回。 */
-    private fun drainFrames() {
-        while (true) {
-            val frame = latestFrame.getAndSet(null) ?: return
-            writeMessage(Protocol.TYPE_FRAME, frame)
+    /** 安排写最新画面。参数 peer 是截屏时的连接；慢网络最多积压一张待发图片。 */
+    private fun scheduleFrame(peer: Peer) {
+        if (!peer.draining.compareAndSet(false, true)) return
+        queue {
+            try {
+                if (active !== peer) return@queue
+                val frame = peer.latest.getAndSet(null) ?: return@queue
+                val visible = if (displayStatus().mode != 1 && !peer.captureFailed) frame else BankGuard.blackJpeg()
+                writeMessage(Protocol.TYPE_FRAME, visible, peer)
+            } finally {
+                peer.draining.set(false)
+                if (active === peer && peer.latest.get() != null) scheduleFrame(peer)
+            }
+        }
+    }
+
+    /** 将参数 block 交给发送线程；停止后到达的截图和状态回调可直接丢弃。 */
+    private fun queue(block: () -> Unit) {
+        if (!running.get()) return
+        try {
+            writer.execute(block)
+        } catch (error: java.util.concurrent.RejectedExecutionException) {
+            if (running.get()) AppLog.error("投屏发送队列不可用", error)
+        }
+    }
+
+    /** 服务停止时唤醒阻塞的读写线程。无参数、无返回值。 */
+    private fun disconnectClient() {
+        epoch.incrementAndGet()
+        try {
+            client.get()?.close()
+        } catch (error: Exception) {
+            AppLog.error("断开电脑失败", error)
         }
     }
 
     /** 停掉监听、断开电脑、关掉发送线程。可以重复调用。 */
-    fun close() {
-        running.set(false)
-        authed.set(false)
-        try {
-            clientSocket?.close()
-        } catch (error: Exception) {
-            AppLog.error("断开电脑失败", error)
+    fun close(reason: String) {
+        val peer = active
+        if (peer != null && !peer.socket.isClosed) {
+            // 网络拥塞时主线程只短暂等候，随后关闭 socket 唤醒所有读写线程。
+            val sent = CountDownLatch(1)
+            queue {
+                try {
+                    writeMessage(Protocol.TYPE_ERROR, reason.toByteArray(Charsets.UTF_8), peer)
+                } finally {
+                    sent.countDown()
+                }
+            }
+            sent.await(150, TimeUnit.MILLISECONDS)
         }
+        running.set(false)
+        disconnectClient()
         try {
             serverSocket?.close()
         } catch (error: Exception) {
@@ -172,7 +243,7 @@ class ControlServer(
         acceptThread?.join(1000)
     }
 
-    /** 等电脑连上来。已经连上过的电脑断开后，由上层停掉投屏，不再继续等下一台。 */
+    /** 等电脑连接。参数 server 为监听套接字，同时只接待一个握手或认证会话。 */
     private fun acceptLoop(server: ServerSocket) {
         while (running.get()) {
             val socket = try {
@@ -181,113 +252,138 @@ class ControlServer(
                 if (running.get()) AppLog.error("等待电脑时中断", error)
                 break
             }
-            if (!serving.compareAndSet(false, true)) {
-                AppLog.info("已经有电脑连着，拒绝另一条连接")
-                try {
-                    socket.close()
-                } catch (error: Exception) {
-                    AppLog.error("拒绝多余连接失败", error)
+            if (!client.compareAndSet(null, socket) || !running.get()) {
+                socket.use {
+                    try {
+                        it.getOutputStream().write(Protocol.encode(Protocol.TYPE_BUSY, "手机已有连接，正在等待".toByteArray(Charsets.UTF_8)))
+                    } catch (error: Exception) {
+                        AppLog.info("电脑在忙碌提示送达前退出")
+                    }
                 }
                 continue
             }
-            // 接待放在单独线程，这边才能继续 accept，把多出来的连接立刻拒掉
             Thread({
                 try {
                     handleClient(socket)
                 } finally {
-                    serving.set(false)
+                    client.compareAndSet(socket, null)
                 }
             }, "pm-client").start()
         }
     }
 
-    /**
-     * 处理一台电脑的整段连接：先对验证码，再收点击、发画面。
-     * 参数 socket 是刚 accept 到的连接。函数返回时连接已经关掉。
-     */
+    /** 参数 socket 是刚接入的电脑。先验证固定码和本次手机授权，只有成功后才发送画面和接受操作。 */
     private fun handleClient(socket: Socket) {
         AppLog.info("------------- 有电脑连上来 ${socket.inetAddress?.hostAddress} -------------")
         var sessionAuthed = false
+        var supportsResume = false
+        var intentional = false
         try {
             socket.tcpNoDelay = true
             socket.keepAlive = true
             socket.soTimeout = 8000
             val input = DataInputStream(socket.getInputStream())
-            val output = DataOutputStream(socket.getOutputStream())
-            clientSocket = socket
-            clientOutput = output
-            val hello = readMessage(input)
-            val given = hello.second.toString(Charsets.UTF_8).trim()
-            if (hello.first != Protocol.TYPE_HELLO || !acceptCode(given)) {
-                writeMessage(Protocol.TYPE_ERROR, "验证码不对".toByteArray(Charsets.UTF_8))
+            val peer = Peer(socket)
+            val (helloType, helloPayload) = readMessage(input, 128)
+            val hello = helloPayload.toString(Charsets.UTF_8)
+            supportsResume = helloType == Protocol.TYPE_RESUME
+            var resume = if (supportsResume) hello.substringAfter('\n', "") else null
+            val given = if (supportsResume) hello.substringBefore('\n') else hello.trim()
+            if ((!supportsResume && helloType != Protocol.TYPE_HELLO) || !acceptCode(given)) {
+                writeMessage(Protocol.TYPE_ERROR, "验证码不对".toByteArray(Charsets.UTF_8), peer)
                 return
             }
-            socket.soTimeout = 15000
-            authed.set(true)
+            // 新版 HELLO 的尾随换行是能力标记，旧版手机会 trim 后照常核对验证码。
+            val provisional = helloType == Protocol.TYPE_HELLO && hello == "$code\n"
+            val open = { running.get() && !socket.isClosed }
+            if (provisional) {
+                val refusal = authorize(null, true, open)
+                if (refusal != null) {
+                    writeMessage(Protocol.TYPE_ERROR, refusal.toByteArray(Charsets.UTF_8), peer)
+                    return
+                }
+                val proposal = sessionInfo() ?: return
+                writeMessage(Protocol.TYPE_SESSION, proposal.toByteArray(Charsets.UTF_8), peer)
+                val cutoff = SystemClock.elapsedRealtime() + 8000
+                while (true) {
+                    val remaining = cutoff - SystemClock.elapsedRealtime()
+                    if (remaining <= 0) return
+                    socket.soTimeout = remaining.toInt()
+                    val (ack, data) = readMessage(input, 8)
+                    if (ack == Protocol.TYPE_SESSION && data.isEmpty()) break
+                    if (ack != Protocol.TYPE_PING || data.isNotEmpty()) return
+                    writeMessage(Protocol.TYPE_PONG, ByteArray(0), peer)
+                }
+                resume = proposal.substringBefore('\n')
+                supportsResume = true
+            }
+            val refusal = authorize(resume, false, open)
+            if (refusal != null) {
+                writeMessage(Protocol.TYPE_ERROR, refusal.toByteArray(Charsets.UTF_8), peer)
+                return
+            }
             sessionAuthed = true
-            try {
-                onConnectionChanged(true)
-            } catch (error: Exception) {
-                AppLog.error("通知电脑已连上失败", error)
+            socket.soTimeout = 60_000
+            epoch.incrementAndGet()
+            if (!provisional) {
+                val info = sessionInfo() ?: return
+                writeMessage(Protocol.TYPE_SESSION, info.toByteArray(Charsets.UTF_8), peer)
             }
             val (width, height) = sizeProvider()
-            if (width > 0 && height > 0) {
-                writeMessage(Protocol.TYPE_SCREEN, Protocol.screenPayload(width, height))
-            }
+            if (width > 0 && height > 0) writeMessage(Protocol.TYPE_SCREEN, Protocol.screenPayload(width, height), peer)
+            active = peer
             sendControl(MirrorAccessibilityService.instance != null)
-            // 屏幕不动的时候手机不会出新画面，把手头最新的一帧补给刚连上的电脑
-            val pending = lastFrame?.let { visibleFrame(it) } ?: if (BankGuard.blocked()) BankGuard.blackJpeg() else null
-            if (pending != null && latestFrame.compareAndSet(null, pending)) {
-                writer.execute { drainFrames() }
-            }
-            if (BankGuard.blocked()) tell(BankGuard.refuseMessage())
+            refreshPrivacy()
             AppLog.info("------------- 验证码通过，开始发送画面 -------------")
-            while (running.get()) {
+            while (running.get() && !socket.isClosed) {
                 val (type, payload) = try {
                     readMessage(input)
                 } catch (_: SocketTimeoutException) {
-                    AppLog.info("电脑长时间没有回应，断开")
+                    AppLog.info("电脑连续 60 秒没有回应，断开连接")
                     break
                 }
-                when (type) {
-                    Protocol.TYPE_PING -> writeMessage(Protocol.TYPE_PONG, ByteArray(0))
-                    Protocol.TYPE_TAP -> handleTap(payload)
-                    Protocol.TYPE_SWIPE -> handleSwipe(payload)
-                    Protocol.TYPE_TEXT -> handleText(payload)
-                    Protocol.TYPE_KEY -> handleKey(payload)
-                    Protocol.TYPE_BUTTON -> {
-                        handleButton(payload)
-                        // 锁屏会中断这次连接，投屏必须马上停，不能继续等电脑自己连回来
-                        if (payload.firstOrNull()?.toInt() == Protocol.BUTTON_LOCK) {
-                            AppLog.info("电脑要求锁屏，结束这次投屏")
-                            break
-                        }
+                if (type == Protocol.TYPE_SESSION && payload.isEmpty()) {
+                    supportsResume = true
+                    continue
+                }
+                if (type == Protocol.TYPE_DISCONNECT && payload.isEmpty()) {
+                    intentional = true
+                    break
+                }
+                if (type != Protocol.TYPE_PING && inputSession() == null) {
+                    files.reset()
+                    report("请先在手机上亮屏并解锁")
+                    continue
+                }
+                try {
+                    when (type) {
+                        Protocol.TYPE_PING -> replyPing(peer)
+                        Protocol.TYPE_TAP -> handleTap(payload)
+                        Protocol.TYPE_SWIPE -> handleSwipe(payload)
+                        Protocol.TYPE_TEXT -> handleText(payload)
+                        Protocol.TYPE_KEY -> handleKey(payload)
+                        Protocol.TYPE_BUTTON -> handleButton(payload)
+                        Protocol.TYPE_BRIGHTNESS -> handleBrightness(payload)
+                        Protocol.TYPE_FILE_BEGIN -> handleFileBegin(payload)
+                        Protocol.TYPE_FILE_CHUNK -> if (!refuseBank()) tell(files.chunk(payload)) else files.reset()
+                        Protocol.TYPE_FILE_END -> if (!refuseBank()) tell(files.end(payload.firstOrNull()?.toInt() == 1)) else files.reset()
+                        else -> AppLog.info("忽略未知消息类型 ${type}")
                     }
-                    Protocol.TYPE_BRIGHTNESS -> handleBrightness(payload)
-                    Protocol.TYPE_FILE_BEGIN -> handleFileBegin(payload)
-                    Protocol.TYPE_FILE_CHUNK -> if (!refuseBank()) tell(files.chunk(payload)) else files.reset()
-                    Protocol.TYPE_FILE_END -> if (!refuseBank()) tell(files.end(payload.firstOrNull()?.toInt() == 1)) else files.reset()
-                    else -> AppLog.info("忽略未知消息类型 ${type}")
+                } catch (error: RuntimeException) {
+                    AppLog.error("执行电脑请求失败，类型 ${type}，保留投屏连接", error)
+                    report("手机没有允许这次操作，投屏连接已保留")
                 }
             }
         } catch (error: Exception) {
-            if (running.get()) AppLog.info("电脑断开了：${error.message}")
+            if (running.get()) AppLog.info("电脑连接中断，已认证 ${sessionAuthed}，原因 ${error.javaClass.simpleName}：${error.message}")
         } finally {
-            authed.set(false)
-            latestFrame.set(null)
-            lastControl = null
-            clientOutput = null
-            clientSocket = null
-            files.reset()
-            onConnectionChanged(false)
+            active = null
+            epoch.incrementAndGet()
             try {
                 socket.close()
-            } catch (error: Exception) {
-                AppLog.error("关闭电脑连接失败", error)
-            }
-            if (sessionAuthed) {
-                AppLog.info("------------- 电脑连接已结束，停止投屏 -------------")
-                onSessionEnded()
+            } finally {
+                if (sessionAuthed) onSessionEnded(intentional || !supportsResume)
+                files.reset()
             }
         }
     }
@@ -297,7 +393,7 @@ class ControlServer(
      * 返回值 true 表示通过。
      */
     private fun acceptCode(given: String): Boolean {
-        val now = android.os.SystemClock.elapsedRealtime()
+        val now = SystemClock.elapsedRealtime()
         if (now < lockedUntil) return false
         if (given == code) {
             failures = 0
@@ -314,9 +410,9 @@ class ControlServer(
     }
 
     /** 读一帧。长度异常直接断开这条连接。返回类型和载荷。 */
-    private fun readMessage(input: DataInputStream): Pair<Int, ByteArray> {
+    private fun readMessage(input: DataInputStream, limit: Int = Protocol.MAX_BYTES): Pair<Int, ByteArray> {
         val size = input.readInt()
-        if (size < 1 || size > Protocol.MAX_BYTES) {
+        if (size < 1 || size > limit) {
             throw IllegalStateException("消息长度不对 ${size}")
         }
         val body = ByteArray(size)
@@ -325,17 +421,35 @@ class ControlServer(
         return type to body.copyOfRange(1, body.size)
     }
 
-    /** 写一帧。没有连接时静默跳过。画面必须等验证码通过之后才写，避免和握手挤在一起。 */
-    private fun writeMessage(type: Int, payload: ByteArray) {
-        if ((type == Protocol.TYPE_FRAME || type == Protocol.TYPE_SCREEN) && !authed.get()) return
-        val output = clientOutput ?: return
+    /** 回应参数 peer 发来的心跳；写端阻塞时多次探活只排一条回应，不会挤占读线程或一直累积。 */
+    private fun replyPing(peer: Peer) {
+        if (!peer.pongPending.compareAndSet(false, true)) return
+        queue {
+            try {
+                writeMessage(Protocol.TYPE_PONG, ByteArray(0), peer)
+            } finally {
+                peer.pongPending.set(false)
+            }
+        }
+    }
+
+    /** 给当前认证连接排队回包。参数 type、payload 是消息类型和内容，读线程可以继续等心跳和断线。 */
+    private fun sendMessage(type: Int, payload: ByteArray) {
+        val peer = active ?: return
+        queue { writeMessage(type, payload, peer) }
+    }
+
+    /** 写一条消息。参数 type、payload 是协议内容，peer 固定为消息产生时的那条连接；写失败唤醒读线程。 */
+    private fun writeMessage(type: Int, payload: ByteArray, peer: Peer) {
+        if (peer.socket.isClosed) return
         try {
-            synchronized(output) {
-                output.write(Protocol.encode(type, payload))
-                output.flush()
+            synchronized(peer.output) {
+                peer.output.write(Protocol.encode(type, payload))
+                peer.output.flush()
             }
         } catch (error: Exception) {
-            AppLog.error("发给电脑失败", error)
+            if (!peer.socket.isClosed) AppLog.error("发给电脑失败", error)
+            peer.socket.close()
         }
     }
 
@@ -380,7 +494,7 @@ class ControlServer(
         val modifiers = if (payload.size > 1) payload[1].toInt() and 0xFF else 0
         if (code == Protocol.KEY_COPY || code == Protocol.KEY_CUT) {
             val selected = MirrorAccessibilityService.selectedText()
-            if (selected != null) writeMessage(Protocol.TYPE_CLIPBOARD, selected.toByteArray(Charsets.UTF_8))
+            if (selected != null) sendMessage(Protocol.TYPE_CLIPBOARD, selected.toByteArray(Charsets.UTF_8))
         }
         report(MirrorAccessibilityService.key(code, modifiers))
     }
@@ -422,15 +536,15 @@ class ControlServer(
     /** 把一句话发给电脑显示出来。null 表示没什么要说的。传文件的结果用它，每一句都要送到。 */
     private fun tell(message: String?) {
         if (message.isNullOrBlank()) return
-        writeMessage(Protocol.TYPE_INFO, message.toByteArray(Charsets.UTF_8))
+        sendMessage(Protocol.TYPE_INFO, message.toByteArray(Charsets.UTF_8))
     }
 
     /** 把操作失败的原因发给电脑，最多 5 秒说一次，免得连续点击时刷屏。空字符串表示成功，不发。 */
     private fun report(message: String?) {
         if (message.isNullOrBlank()) return
-        val now = android.os.SystemClock.elapsedRealtime()
+        val now = SystemClock.elapsedRealtime()
         if (now - lastInfoAt < 5000) return
         lastInfoAt = now
-        writeMessage(Protocol.TYPE_INFO, message.toByteArray(Charsets.UTF_8))
+        sendMessage(Protocol.TYPE_INFO, message.toByteArray(Charsets.UTF_8))
     }
 }

@@ -40,13 +40,14 @@ enum Discovery {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let parts = trimmed.split(separator: ":", omittingEmptySubsequences: false)
         let host = String(parts.first ?? "")
-        if host.isEmpty {
-            throw LinkError.failed("手动 IP 是空的")
+        var address = in_addr()
+        guard parts.count <= 2, inet_pton(AF_INET, host, &address) == 1 else {
+            throw LinkError.rejected("手动 IP 格式不对，请填写手机页面上的 IPv4 地址")
         }
         var port = Protocol.tcpPort
         if parts.count > 1 {
-            guard let parsed = UInt16(parts[1]) else {
-                throw LinkError.failed("端口不对")
+            guard let parsed = UInt16(parts[1]), parsed > 0 else {
+                throw LinkError.rejected("端口应为 1 到 65535 的整数")
             }
             port = parsed
         }

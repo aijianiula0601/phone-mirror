@@ -7,11 +7,12 @@ enum MirrorPhase {
     case idle
     case connecting
     case connected
+    case recovering
 }
 
 /**
  Mac 这边的一条投屏会话。
- 功能：按验证码找到手机，收画面，把鼠标键盘和拖进来的文件发过去。断了会自己重连，直到用户点断开。
+ 功能：按验证码找到手机，收画面，把鼠标键盘和文件发过去。网络中断时用手机签发的本次凭据恢复连接。
  注意：同时只连一台手机。connect 和 disconnect 只在主线程调用。
  */
 final class MirrorSession: ObservableObject {
@@ -23,6 +24,9 @@ final class MirrorSession: ObservableObject {
     @Published var frame: NSImage?
     @Published var canControl = true
     @Published var notice: String?
+    /** 手机持续上报的锁屏、受限或只读原因。收到正常状态后才清掉。 */
+    @Published private(set) var displayMessage: String?
+    private var hideFrames = false
 
     /** 记住手机屏幕亮度用的名字，界面上的滑块和这里读的是同一个。存的是 0 到 100，负数表示不管，用手机自己的亮度。 */
     static let brightnessKey = "phoneBrightness"
@@ -30,6 +34,7 @@ final class MirrorSession: ObservableObject {
     private let log = Logger(subsystem: "app.phonemirror.mac", category: "session")
     private let stateLock = NSLock()
     private var link: TcpLink?
+    private var linkAuthenticated = false
     private var generation = 0
     private var noticeSerial = 0
     private var sendingFiles = false
@@ -37,7 +42,7 @@ final class MirrorSession: ObservableObject {
     private let outbox = DispatchQueue(label: "app.phonemirror.mac.outbox")
 
     /**
-     按验证码连接，连不上或中途断了会每 2 秒重试一次。
+     按验证码连接。暂时找不到手机时退避重试，最多等 30 秒。
      参数 code 只要数字，manualHost 留空就自动找，填了就直接连那个 IP。
      */
     func connect(code: String, manualHost: String) {
@@ -48,7 +53,7 @@ final class MirrorSession: ObservableObject {
         }
         let host = manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
         // 已经在找手机或已经连上时，不要再开一条连接，否则手机会把上一条当成断开
-        if phase == .connecting || phase == .connected { return }
+        guard phase == .idle else { return }
         let generation = restart()
         phase = .connecting
         status = host.isEmpty ? "正在找手机…" : "正在连接 \(host)…"
@@ -58,11 +63,12 @@ final class MirrorSession: ObservableObject {
         }
     }
 
-    /** 主动断开，也不再自动重连。手机上的投屏会跟着停，要再连必须先在手机上重新开始。 */
+    /** 主动断开，回到连接页等用户再次点连接。手机根据自己的重连时限决定是否继续等待。 */
     func disconnect() {
-        _ = restart()
+        let wasRecovering = phase == .recovering
+        _ = restart(notifyPhone: phase == .connected || phase == .recovering)
         phase = .idle
-        status = ""
+        status = wasRecovering ? "已取消自动恢复。如果手机仍在等待原连接，可以在手机上停止并重新开始投屏。" : ""
         log.info("------------- 已断开 -------------")
     }
 
@@ -117,8 +123,9 @@ final class MirrorSession: ObservableObject {
      注意：一次只发一批，上一批没发完时再拖会提示等一下。
      */
     func sendFiles(_ urls: [URL]) {
+        guard phase == .connected, displayMessage == nil else { return }
         stateLock.lock()
-        let current = link
+        let current = linkAuthenticated ? link : nil
         let generation = self.generation
         let busy = sendingFiles
         if current != nil && !busy { sendingFiles = true }
@@ -215,85 +222,156 @@ final class MirrorSession: ObservableObject {
      作废上一轮连接，清掉画面和提示。
      返回值是新一轮的代号，后台线程拿着它判断自己有没有过期。
      */
-    private func restart() -> Int {
+    private func restart(notifyPhone: Bool = false) -> Int {
         stateLock.lock()
         generation += 1
         let value = generation
         let old = link
         link = nil
+        linkAuthenticated = false
         stateLock.unlock()
-        old?.close()
+        old?.close(notifyPhone: notifyPhone)
         frame = nil
         notice = nil
+        displayMessage = nil
+        hideFrames = false
         canControl = true
         return value
     }
 
     /**
      一轮连接的后台主循环：找手机、连上、收消息。
-     还没连上时可以重试，方便等手机开始投屏。一旦连上后再断开，就停下来，必须先在手机上重新开始投屏。
-     参数 generation 是这一轮的代号。用户点了断开或重新连接，这个循环就自己退出。
+     首次等手机最多 30 秒。意外断线按退避间隔恢复同一会话，手机给出的 0 秒表示票据在本轮投屏内持续有效。
+     参数 code 是验证码，manualHost 是手动地址，generation 是这一轮的代号。无返回值。
      注意：手机明确拒绝（比如验证码不对）时不再重试，回到输入页。
      */
     private func run(code: String, manualHost: String, generation: Int) {
-        var reachedPhone = false
+        let clock = ContinuousClock()
+        var deadline: ContinuousClock.Instant? = clock.now + .seconds(30)
+        var recoverySeconds = 90
+        var ticket: String?
+        var lastEndpoint: PhoneEndpoint?
+        var tryLastAddress = false
+        var lastReason = "还没找到手机"
+        var retryDelay = 1.0
         while isCurrent(generation) {
+            if let deadline, clock.now >= deadline {
+                let advice = ticket == nil ? "请确认手机已开始投屏、双方处于同一 Wi-Fi，然后再点连接。" : "自动恢复已超时。请查看手机上的投屏状态后重新连接。"
+                finish("\(lastReason)。\(advice)", generation: generation)
+                return
+            }
+            var authenticated = false
+            let resuming = ticket != nil
             do {
                 // ------------ 找到手机并连上 ---------------
-                let endpoint = manualHost.isEmpty ? try Discovery.find(code: code) : try Discovery.manual(manualHost)
+                let endpoint: PhoneEndpoint
+                if !manualHost.isEmpty {
+                    endpoint = try Discovery.manual(manualHost)
+                } else if tryLastAddress, let lastEndpoint {
+                    endpoint = lastEndpoint
+                    tryLastAddress = false
+                } else {
+                    tryLastAddress = ticket != nil && lastEndpoint != nil
+                    endpoint = try Discovery.find(code: code)
+                }
+                guard isCurrent(generation) else { return }
                 let link = try TcpLink.connect(host: endpoint.host, port: endpoint.port)
                 guard adopt(link, generation: generation) else {
                     link.close()
                     return
                 }
-                log.info("------------- 已连到 \(endpoint.host, privacy: .public)，发送验证码 -------------")
-                link.send(type: Protocol.hello, payload: Data(code.utf8))
-                keepAlive(link)
-                var brightnessSent = false
+                // 投屏期间保持后台心跳按时执行；仍允许 Mac 按用户的设置休眠。
+                let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "保持手机投屏连接")
+                defer { ProcessInfo.processInfo.endActivity(activity) }
+                log.info("------------- TCP 已连接 \(endpoint.host, privacy: .public):\(endpoint.port)，恢复原会话 \(ticket != nil) -------------")
+                if let ticket {
+                    link.send(type: Protocol.resume, payload: Data("\(code)\n\(ticket)".utf8))
+                } else {
+                    // 换行声明支持两步握手；旧手机会去除末尾空白，仍按六位验证码验证。
+                    link.send(type: Protocol.hello, payload: Data("\(code)\n".utf8))
+                }
+                let handshakeDeadline = min(deadline ?? (clock.now + .seconds(15)), clock.now + .seconds(15))
+                try link.setReceiveTimeout(seconds: max(1, Int((handshakeDeadline - clock.now).components.seconds)))
                 // ------------ 一直收消息，直到断开 ---------------
                 while true {
+                    if !authenticated, clock.now >= handshakeDeadline { throw LinkError.failed("手机未及时确认握手") }
                     let (type, payload) = try link.receive()
-                    if type == Protocol.screen {
-                        reachedPhone = true
-                        // 验证码通过后再补上次调过的亮度，避免握手还没完就改手机屏幕
-                        if !brightnessSent {
-                            brightnessSent = true
-                            if let saved = UserDefaults.standard.object(forKey: Self.brightnessKey) as? Double, saved >= 0 {
-                                link.send(type: Protocol.brightness, payload: Data([UInt8(min(100, saved))]))
-                            }
+                    if type == Protocol.session {
+                        let fields = String(decoding: payload, as: UTF8.self).split(separator: "\n")
+                        guard let first = fields.first, UUID(uuidString: String(first)) != nil else {
+                            throw LinkError.rejected("手机返回的会话凭据无效，请重新开始投屏")
                         }
+                        let needsAcknowledgment = !resuming && ticket == nil
+                        ticket = String(first)
+                        lastEndpoint = endpoint
+                        let seconds = fields.count == 2 ? Int(fields[1]) : nil
+                        recoverySeconds = seconds.flatMap { (0...86_400).contains($0) ? $0 : nil } ?? 90
+                        if needsAcknowledgment { link.send(type: Protocol.session) }
+                    } else if type == Protocol.busy {
+                        let reason = String(data: payload, encoding: .utf8) ?? "手机上已有一台电脑连接"
+                        throw LinkError.failed(reason)
+                    } else if type == Protocol.screen && !authenticated {
+                        guard adopt(link, generation: generation, authenticated: true) else { return }
+                        authenticated = true
+                        lastEndpoint = endpoint
+                        deadline = nil
+                        try link.setReceiveTimeout(seconds: 60)
+                        // 手机的握手阶段只接受确认包，认证完成后才启动定时心跳。
+                        keepAlive(link)
+                        log.info("------------- 已通过手机验证，开始接收画面 -------------")
+                        update(generation) {
+                            self.phase = .connected
+                            self.status = ""
+                        }
+                        if let saved = UserDefaults.standard.object(forKey: Self.brightnessKey) as? Double, saved >= 0 {
+                            link.send(type: Protocol.brightness, payload: Data([UInt8(min(100, saved))]))
+                        }
+                    } else if authenticated || type == Protocol.error {
+                        try handle(type: type, payload: payload, generation: generation)
                     }
-                    try handle(type: type, payload: payload, generation: generation)
                 }
             } catch LinkError.rejected(let message) {
-                log.error("手机拒绝了连接 \(message, privacy: .public)")
-                update(generation) {
-                    _ = self.restart()
-                    self.phase = .idle
-                    self.status = message
-                }
+                finish(message, generation: generation)
                 return
             } catch {
-                let reason = error.localizedDescription
+                guard isCurrent(generation) else { return }
+                lastReason = error.localizedDescription
                 dropLink(generation)
-                if reachedPhone {
-                    log.error("连接中断 \(reason, privacy: .public)，等手机重新开始投屏")
-                    update(generation) {
-                        _ = self.restart()
-                        self.phase = .idle
-                        self.status = "连接已断开。请在手机上重新开始投屏，再点连接。"
-                    }
+                if authenticated && ticket == nil {
+                    finish("\(lastReason)。手机端未提供自动恢复凭据，请重新连接。", generation: generation)
                     return
                 }
-                log.error("还没连上 \(reason, privacy: .public)，2 秒后重试")
+                if ticket != nil && (authenticated || !resuming) {
+                    deadline = recoverySeconds == 0 ? nil : clock.now + .seconds(recoverySeconds)
+                    tryLastAddress = true
+                    retryDelay = 1
+                }
+                let recovering = ticket != nil
+                let progress = recovering ? "正在恢复原投屏连接" : "正在重新连接"
+                let message = "\(lastReason)。\(progress)…"
+                log.info("\(progress, privacy: .public)，原因 \(lastReason, privacy: .public)")
                 update(generation) {
-                    self.phase = .connecting
+                    self.phase = recovering ? .recovering : .connecting
                     self.frame = nil
                     self.notice = nil
-                    self.status = "\(reason)，正在重试…"
+                    self.displayMessage = nil
+                    self.hideFrames = false
+                    self.status = message
                 }
             }
-            Thread.sleep(forTimeInterval: 2)
+            Thread.sleep(forTimeInterval: retryDelay)
+            retryDelay = min(6, retryDelay * 2)
+        }
+    }
+
+    /** 显示最终原因并结束本轮重试。参数 message 为手机回复或网络诊断，generation 只允许当前轮次更新界面。无返回值。 */
+    private func finish(_ message: String, generation: Int) {
+        log.info("------------- 连接已结束：\(message, privacy: .public) -------------")
+        dropLink(generation)
+        update(generation) {
+            _ = self.restart()
+            self.phase = .idle
+            self.status = message
         }
     }
 
@@ -305,12 +383,16 @@ final class MirrorSession: ObservableObject {
         switch type {
         case Protocol.frame:
             guard let image = NSImage(data: payload) else { return }
-            update(generation) { self.frame = image }
-        case Protocol.screen:
-            log.info("------------- 验证码通过，开始收画面 -------------")
+            update(generation) { if !self.hideFrames { self.frame = image } }
+        case Protocol.display:
+            guard let mode = payload.first, mode <= 2 else { return }
+            let reason = String(decoding: payload.dropFirst(), as: UTF8.self)
+            let fallback = mode == 1 ? "手机已暂停共享画面" : "手机画面暂时只读"
+            log.info("画面状态 \(mode)，原因 \(reason, privacy: .public)")
             update(generation) {
-                self.phase = .connected
-                self.status = ""
+                self.hideFrames = mode == 1
+                self.displayMessage = mode == 0 ? nil : (reason.isEmpty ? fallback : reason)
+                if self.hideFrames { self.frame = nil }
             }
         case Protocol.control:
             let allowed = payload.first == 1
@@ -358,8 +440,8 @@ final class MirrorSession: ObservableObject {
     }
 
     /**
-     每 3 秒问候一次手机。
-     手机 15 秒收不到东西会断开，Mac 15 秒收不到回答也会断开，靠这个保持连接。
+     每 3 秒向参数 link 发送一次心跳。无返回值，连接一关就停止。
+     验证通过后，两端都允许连续 60 秒收不到数据，画面暂时停更时仍靠心跳保持连接。
      */
     private func keepAlive(_ link: TcpLink) {
         DispatchQueue.global().asyncAfter(deadline: .now() + 3) { [weak self, weak link] in
@@ -371,8 +453,9 @@ final class MirrorSession: ObservableObject {
 
     /** 把一条操作排队交给当前连接，按先后顺序发。没连上就不管。 */
     private func send(type: UInt8, payload: Data) {
+        guard phase == .connected, displayMessage == nil else { return }
         stateLock.lock()
-        let current = link
+        let current = linkAuthenticated ? link : nil
         stateLock.unlock()
         outbox.async { current?.send(type: type, payload: payload) }
     }
@@ -385,14 +468,15 @@ final class MirrorSession: ObservableObject {
     }
 
     /**
-     把新连上的连接登记为当前连接。
+     登记参数 link 与轮次 generation。参数 authenticated 仅在手机确认握手后允许发送用户操作。
      返回 false 说明这一轮已经过期，调用方要自己把连接关掉。
      */
-    private func adopt(_ link: TcpLink, generation: Int) -> Bool {
+    private func adopt(_ link: TcpLink, generation: Int, authenticated: Bool = false) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard self.generation == generation else { return false }
         self.link = link
+        linkAuthenticated = authenticated
         return true
     }
 
@@ -400,7 +484,10 @@ final class MirrorSession: ObservableObject {
     private func dropLink(_ generation: Int) {
         stateLock.lock()
         let current = self.generation == generation ? link : nil
-        if current != nil { link = nil }
+        if current != nil {
+            link = nil
+            linkAuthenticated = false
+        }
         stateLock.unlock()
         current?.close()
     }

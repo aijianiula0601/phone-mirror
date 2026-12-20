@@ -30,6 +30,16 @@ enum Protocol {
     static let fileBegin: UInt8 = 16
     static let fileChunk: UInt8 = 17
     static let fileEnd: UInt8 = 18
+    /** 手机签发的本次投屏凭据和恢复秒数，UTF-8 两行。只保存在本次连接的内存里。 */
+    static let session: UInt8 = 19
+    /** 意外断线后的首包，UTF-8 两行：原验证码、手机签发的 UUID。 */
+    static let resume: UInt8 = 20
+    /** Mac 主动退出，空载荷。 */
+    static let disconnect: UInt8 = 21
+    /** 显示状态：首字节 0 为正常、1 为暂停并清屏、2 为只读，后面是 UTF-8 提示。 */
+    static let display: UInt8 = 22
+    /** 手机正服务另一条连接，文字载荷说明原因。 */
+    static let busy: UInt8 = 23
 
     static let keyBackspace: UInt8 = 1
     static let keyEnter: UInt8 = 2

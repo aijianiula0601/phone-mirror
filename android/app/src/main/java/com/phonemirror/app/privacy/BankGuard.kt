@@ -113,7 +113,7 @@ object BankGuard {
     fun blocked(): Boolean {
         synchronized(lock) {
             val current = lastRealPackage
-            if (current.isEmpty()) return hiding
+            if (current.isEmpty()) return hiding || !shareAll
             val bank = current in bankPackages || isBankPackage(current)
             hideBank = bank
             return bank || (!shareAll && current !in sharedPackages)

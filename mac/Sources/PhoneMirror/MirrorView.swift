@@ -12,8 +12,12 @@ struct MirrorView: View {
     var body: some View {
         VStack(spacing: 10) {
             topBar
-            if !session.canControl {
-                banner
+            if session.phase == .recovering {
+                banner(session.status)
+            } else if let message = session.displayMessage {
+                banner(message)
+            } else if !session.canControl {
+                banner("现在只能看，不能点。请在手机上的「手镜」打开「允许电脑操作」。")
             }
             ScreenCanvas(
                 image: session.frame,
@@ -28,8 +32,10 @@ struct MirrorView: View {
                 onFiles: { session.sendFiles($0) }
             )
             .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+            .allowsHitTesting(session.phase == .connected && session.displayMessage == nil)
             .overlay(alignment: .top) { noticeBubble }
             bottomBar
+                .disabled(session.phase != .connected || session.displayMessage != nil)
         }
         .padding(.horizontal, 14)
         .padding(.bottom, 14)
@@ -41,9 +47,9 @@ struct MirrorView: View {
     private var topBar: some View {
         HStack(spacing: 8) {
             Circle()
-                .fill(Theme.accent)
+                .fill(session.phase == .recovering ? Theme.warn : Theme.accent)
                 .frame(width: 8, height: 8)
-            Text("已连上")
+            Text(session.phase == .recovering ? "恢复中" : "已连上")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Theme.text)
             Text("直接用键盘打字，文件拖进画面就能发")
@@ -59,6 +65,7 @@ struct MirrorView: View {
                 Label("亮度", systemImage: "sun.max.fill")
             }
             .buttonStyle(PillButtonStyle())
+            .disabled(session.phase != .connected || session.displayMessage != nil)
             .help("调手机屏幕的亮度。调暗了这里照样能看能操作")
             .popover(isPresented: $showBrightness, arrowEdge: .bottom) { BrightnessPanel(session: session) }
             Button {
@@ -67,17 +74,18 @@ struct MirrorView: View {
                 Label("锁屏", systemImage: "lock.fill")
             }
             .buttonStyle(PillButtonStyle())
-            .help("让手机锁屏。锁屏后投屏会马上停，要再连必须先在手机上重新开始投屏")
+            .disabled(session.phase != .connected || session.displayMessage != nil)
+            .help("锁定手机，解锁后恢复正常投屏")
             Button("断开", action: session.disconnect)
                 .buttonStyle(PillButtonStyle())
         }
     }
 
-    /** 手机没允许操作时的橙色提醒。 */
-    private var banner: some View {
+    /** 用横幅持续显示参数 message 中的手机状态，状态解除时由上层收起。返回一行可换行的提醒。 */
+    private func banner(_ message: String) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "hand.raised.fill")
-            Text("现在只能看，不能点。打开手机上的「手镜」，按第 1 步「允许电脑操作」做完，这里马上就能点了。")
+            Text(message)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }

@@ -41,6 +41,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let log = Logger(subsystem: "app.phonemirror.mac", category: "window")
 
     /**
+     用户退出应用时结束本次投屏。参数 sender 是正在退出的应用，返回是否要等断开通知发完。
+     网络线程最多等半秒发送最后一包，主线程照常处理事件，以及系统自己的退出流程。
+     */
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard MirrorSession.shared.phase != .idle else { return .terminateNow }
+        MirrorSession.shared.disconnect()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    /**
      点程序坞、启动台或访达里的图标时调用。
      参数 sender 是当前应用，flag 为 true 表示已经有看得见的窗口。
      返回 true，让系统继续把应用激活到前台。

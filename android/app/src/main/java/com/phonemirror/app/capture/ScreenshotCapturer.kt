@@ -15,6 +15,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 用辅助功能截屏，把手机画面收成一帧帧 JPEG。
@@ -23,14 +24,17 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class ScreenshotCapturer(
     private val context: Context,
-    private val onFrame: (ByteArray) -> Unit,
+    private val captureEpoch: () -> Long?,
+    private val onFrame: (Long, ByteArray) -> Unit,
+    private val onUnavailable: (Long) -> Unit,
     private val onSizeChanged: (Int, Int) -> Unit,
 ) {
     private val thread = HandlerThread("pm-shot")
     private val handler: Handler
     private val executor = Executors.newSingleThreadExecutor()
     private val running = AtomicBoolean(false)
-    private val busy = AtomicBoolean(false)
+    private val activeShot = AtomicLong(0)
+    private var nextShot = 0L
     private var lastWidth = 0
     private var lastHeight = 0
     private var lastShotAt = 0L
@@ -86,32 +90,43 @@ class ScreenshotCapturer(
     /** 到点就截一张。上一张还没回来就等下一轮。 */
     private fun tick() {
         if (!running.get()) return
+        val token = captureEpoch()
+        if (token == null) {
+            handler.postDelayed({ tick() }, SHOT_INTERVAL_MS)
+            return
+        }
         notifySizeIfNeeded()
         val wait = (SHOT_INTERVAL_MS - (SystemClock.elapsedRealtime() - lastShotAt)).coerceAtLeast(0)
         if (wait > 0) {
             handler.postDelayed({ tick() }, wait)
             return
         }
-        if (!busy.compareAndSet(false, true)) {
+        val service = MirrorAccessibilityService.instance
+        if (service == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             handler.postDelayed({ tick() }, SHOT_INTERVAL_MS)
             return
         }
         lastShotAt = SystemClock.elapsedRealtime()
-        val service = MirrorAccessibilityService.instance
-        if (service == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            busy.set(false)
-            handler.postDelayed({ tick() }, SHOT_INTERVAL_MS)
-            return
+        val shot = ++nextShot
+        activeShot.set(shot)
+        // 少数系统在锁屏切换时不回调。超时后作废本次请求，让后续新帧继续；迟到的缓冲区仍会关闭。
+        val timeout = Runnable {
+            if (running.get() && activeShot.compareAndSet(shot, 0)) {
+                AppLog.info("系统截屏回调超时，保留连接并重试")
+                onUnavailable(token)
+                tick()
+            }
         }
-        takeShot(service)
+        handler.postDelayed(timeout, 5_000)
+        takeShot(service, token, shot, timeout)
     }
 
     /**
      * 向辅助功能要一张当前屏幕。
-     * 成功就压成 JPEG 交出去。失败只记日志，锁屏时很常见。
+     * token 和 shot 区分会话与单次请求，timeout 负责回调丢失时重试。系统拒绝截图时通知电脑清屏。
      */
     @RequiresApi(Build.VERSION_CODES.R)
-    private fun takeShot(service: MirrorAccessibilityService) {
+    private fun takeShot(service: MirrorAccessibilityService, token: Long, shot: Long, timeout: Runnable) {
         try {
             service.takeScreenshot(
                 Display.DEFAULT_DISPLAY,
@@ -119,34 +134,42 @@ class ScreenshotCapturer(
                 object : android.accessibilityservice.AccessibilityService.TakeScreenshotCallback {
                     override fun onSuccess(screenshot: android.accessibilityservice.AccessibilityService.ScreenshotResult) {
                         try {
+                            if (!running.get() || activeShot.get() != shot || captureEpoch() != token) return
                             val jpeg = encode(screenshot)
                             if (jpeg != null) {
                                 if (!loggedFirstFrame) {
                                     loggedFirstFrame = true
                                     AppLog.info("------------- 第一帧画面已编码 -------------")
                                 }
-                                onFrame(jpeg)
-                            }
+                                if (activeShot.get() == shot) onFrame(token, jpeg)
+                            } else if (activeShot.get() == shot) onUnavailable(token)
                         } catch (error: Exception) {
                             AppLog.error("编码截屏失败", error)
+                            if (activeShot.get() == shot) onUnavailable(token)
                         } finally {
                             screenshot.hardwareBuffer.close()
-                            busy.set(false)
-                            if (running.get()) handler.post { tick() }
+                            handler.removeCallbacks(timeout)
+                            if (running.get() && activeShot.compareAndSet(shot, 0)) handler.post { tick() }
                         }
                     }
 
                     override fun onFailure(errorCode: Int) {
-                        AppLog.info("截屏失败，错误码 ${errorCode}")
-                        busy.set(false)
-                        if (running.get()) handler.postDelayed({ tick() }, SHOT_INTERVAL_MS)
+                        handler.removeCallbacks(timeout)
+                        if (running.get() && activeShot.compareAndSet(shot, 0)) {
+                            AppLog.info("系统未提供截屏，错误码 ${errorCode}")
+                            onUnavailable(token)
+                            handler.postDelayed({ tick() }, SHOT_INTERVAL_MS)
+                        }
                     }
                 },
             )
         } catch (error: Exception) {
             AppLog.error("发起截屏失败", error)
-            busy.set(false)
-            if (running.get()) handler.postDelayed({ tick() }, SHOT_INTERVAL_MS)
+            handler.removeCallbacks(timeout)
+            if (running.get() && activeShot.compareAndSet(shot, 0)) {
+                onUnavailable(token)
+                handler.postDelayed({ tick() }, SHOT_INTERVAL_MS)
+            }
         }
     }
 

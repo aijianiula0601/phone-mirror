@@ -6,10 +6,12 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.View
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
@@ -20,6 +22,7 @@ import com.phonemirror.app.net.NetAddresses
 import com.phonemirror.app.service.CodeStore
 import com.phonemirror.app.service.MirrorService
 import com.phonemirror.app.service.MirrorState
+import com.phonemirror.app.service.ReconnectSettings
 import com.phonemirror.app.service.ShareSession
 import com.phonemirror.app.util.AppLog
 
@@ -29,12 +32,15 @@ import com.phonemirror.app.util.AppLog
  * 注意：验证码由 CodeStore 保管，这个页面只负责显示和开始/停止。
  */
 class MainActivity : AppCompatActivity() {
-    private lateinit var statusText: TextView
+    private lateinit var errorText: TextView
     private lateinit var codeText: TextView
     private lateinit var ipText: TextView
     private lateinit var accessibilityText: TextView
     private lateinit var guideGroup: View
     private lateinit var toggleButton: MaterialButton
+    private lateinit var reconnectButton: MaterialButton
+    private var reconnectDialog: AlertDialog? = null
+    private val reconnectTick = Runnable { renderReconnectButton() }
     private var stopListen: (() -> Unit)? = null
 
     /** 这次准备共享的应用。选完之后才去申请录屏。共享整个屏幕时是空的。 */
@@ -66,21 +72,24 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
-        statusText = findViewById(R.id.statusText)
+        errorText = findViewById(R.id.errorText)
         codeText = findViewById(R.id.codeText)
         ipText = findViewById(R.id.ipText)
         accessibilityText = findViewById(R.id.accessibilityText)
         guideGroup = findViewById(R.id.guideGroup)
         toggleButton = findViewById(R.id.toggleButton)
+        reconnectButton = findViewById(R.id.reconnectButton)
         toggleButton.setOnClickListener {
             if (MirrorState.running) stopMirror() else startMirror()
         }
+        reconnectButton.setOnClickListener { chooseReconnectDuration() }
         findViewById<MaterialButton>(R.id.accessibilityButton).setOnClickListener {
             openAccessibility()
         }
         findViewById<MaterialButton>(R.id.appInfoButton).setOnClickListener {
             openAppInfo()
         }
+        if (savedInstanceState?.getBoolean(STATE_RECONNECT_DIALOG) == true) chooseReconnectDuration()
         autoStartIfAsked(intent)
     }
 
@@ -103,7 +112,20 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         stopListen?.invoke()
         stopListen = null
+        reconnectButton.removeCallbacks(reconnectTick)
         super.onStop()
+    }
+
+    /** 记录设置弹窗是否打开。参数 outState 由系统保留，旋转屏幕后恢复时长选择框。无返回值。 */
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_RECONNECT_DIALOG, reconnectDialog?.isShowing == true)
+    }
+
+    /** 释放绑定到当前页面窗口的设置弹窗。无参数、无返回值，页面重建后使用新窗口。 */
+    override fun onDestroy() {
+        reconnectDialog?.dismiss()
+        super.onDestroy()
     }
 
     /**
@@ -189,6 +211,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * 打开重连时限选择框，选中后保存并刷新首页。无参数、无返回值。
+     * 选中时立即生效，点「完成」关闭弹窗。修改设置本身不会开始投屏。
+     */
+    private fun chooseReconnectDuration() {
+        val options = ReconnectSettings.durations
+        val selected = options.indexOf(ReconnectSettings.minutes(this))
+        reconnectDialog = MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.reconnect_title)
+            .setSingleChoiceItems(options.map(::durationLabel).toTypedArray(), selected) { _, index ->
+                ReconnectSettings.setMinutes(this, options[index])
+                render()
+            }
+            .setPositiveButton(R.string.reconnect_done, null)
+            .setOnDismissListener { reconnectDialog = null }
+            .show()
+    }
+
+    /** 将 minutes 转为页面上的时长文字并返回；0 表示关闭。 */
+    private fun durationLabel(minutes: Int): String {
+        return if (minutes == 0) getString(R.string.reconnect_off) else getString(R.string.reconnect_minutes, minutes)
+    }
+
+    /**
      * 打开系统的「辅助功能」页面，用户在里面找到「手镜」把开关打开。
      * 系统不让普通应用直接跳到某个应用的开关页，所以只能到这一层。
      */
@@ -204,6 +249,10 @@ class MainActivity : AppCompatActivity() {
 
     /** 按当前状态刷新验证码、IP、两步的说明和按钮。 */
     private fun render() {
+        renderReconnectButton()
+        val error = MirrorState.lastError
+        errorText.text = error
+        errorText.visibility = if (error.isBlank()) View.GONE else View.VISIBLE
         val allowed = MirrorAccessibilityService.isEnabled(this)
         accessibilityText.text = if (allowed) "已打开，电脑可以操作这台手机" else "还没打开，现在电脑只能看，不能点"
         accessibilityText.setTextColor(getColor(if (allowed) R.color.ok else R.color.warning))
@@ -213,13 +262,29 @@ class MainActivity : AppCompatActivity() {
             val ip = NetAddresses.preferredIpv4()
             ipText.text = if (ip == null) "还没连上 Wi-Fi" else "本机 IP $ip"
             toggleButton.text = getString(R.string.start)
-            statusText.text = MirrorState.lastError.ifBlank { "按下面两步做，然后在 Mac 上输入验证码" }
             return
         }
         val port = if (MirrorState.port > 0) ":${MirrorState.port}" else ""
         ipText.text = "Mac 找不到手机时，手动填 ${MirrorState.host}$port"
         toggleButton.text = getString(R.string.stop)
-        statusText.text = if (MirrorState.clientConnected) "电脑已连上" else "正在等 Mac 连接"
+    }
+
+    /**
+     * 刷新重连按钮。无参数、无返回值。等待重连时显示分秒，其余时间显示设定的时长。
+     * 按服务的单调时钟截止时间计算，回到前台会直接显示正确的剩余时间。
+     */
+    private fun renderReconnectButton() {
+        reconnectButton.removeCallbacks(reconnectTick)
+        val remaining = MirrorState.reconnectDeadlineElapsed - SystemClock.elapsedRealtime()
+        val label = if (remaining > 0) {
+            // 不足一秒按一秒显示，下一次刷新对齐数字变化的时刻。
+            val seconds = (remaining + 999) / 1000
+            if (stopListen != null) reconnectButton.postDelayed(reconnectTick, (remaining - 1) % 1000 + 1)
+            getString(R.string.reconnect_countdown, seconds / 60, seconds % 60)
+        } else {
+            durationLabel(ReconnectSettings.minutes(this))
+        }
+        reconnectButton.text = getString(R.string.reconnect_setting, label)
     }
 
     /** 6 位验证码显示成 123 456，方便念。实际连接不用空格。 */
@@ -229,5 +294,6 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_AUTO_START = "autoStart"
+        private const val STATE_RECONNECT_DIALOG = "reconnectDialog"
     }
 }
