@@ -17,7 +17,6 @@ struct ConnectView: View {
     @State private var codeFocused = false
     @State private var historyOpen = false
     @State private var pointerInField = false
-    @State private var pointerInEditor = false
     @State private var pointerInList = false
     @State private var highlighted: String?
 
@@ -56,8 +55,8 @@ struct ConnectView: View {
                 }
             }
         }
-        .task(id: pointerInField || pointerInEditor || pointerInList) {
-            guard !pointerInField, !pointerInEditor, !pointerInList, historyOpen else { return }
+        .task(id: pointerInField || pointerInList) {
+            guard !pointerInField, !pointerInList, historyOpen else { return }
             // 两个相邻视图分别收到移出和移入事件，留出跨过边界的时间。
             try? await Task.sleep(for: .milliseconds(180))
             if !Task.isCancelled { closeHistory() }
@@ -65,7 +64,6 @@ struct ConnectView: View {
         .onChange(of: session.phase) { _, _ in
             closeHistory()
             pointerInField = false
-            pointerInEditor = false
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in closeHistory() }
     }
@@ -116,14 +114,14 @@ struct ConnectView: View {
     /** 原生编辑框支持输入、粘贴和选择历史；列表锚定在下边缘，展开时页面不会移动。 */
     private var codeField: some View {
         ConnectionCodeEditor(
-            code: Binding(get: { code }, set: { code = $0; closeHistory() }),
+            code: Binding(get: { code }, set: { value in
+                code = value
+                highlighted = nil
+                openHistory()
+            }),
             onFocus: { focused in
                 codeFocused = focused
                 if !focused && !pointerInList { closeHistory() }
-            },
-            onHover: { inside in
-                pointerInEditor = inside
-                if inside { openHistory() }
             },
             onClick: openHistory,
             onCommand: handleCommand
@@ -152,10 +150,7 @@ struct ConnectView: View {
                 .padding(.trailing, 4)
             }
         }
-        .onHover { inside in
-            pointerInField = inside
-            if inside { openHistory() }
-        }
+        .onHover { pointerInField = $0 }
         .anchorPreference(key: CodeFieldBounds.self, value: .bounds) { $0 }
     }
 
@@ -191,7 +186,7 @@ struct ConnectView: View {
         .onHover { pointerInList = $0 }
     }
 
-    /** 有成功连接记录时展开；无参数、无返回值，悬停不会切换焦点。 */
+    /** 响应点击、编辑或方向键，有历史记录时展开。无参数、无返回值。 */
     private func openHistory() {
         if !recentCodes.isEmpty { historyOpen = true }
     }

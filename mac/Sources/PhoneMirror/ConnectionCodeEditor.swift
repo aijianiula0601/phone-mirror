@@ -2,13 +2,12 @@ import AppKit
 import SwiftUI
 
 /**
- 连接码的单行编辑器。参数 code 绑定当前输入，onFocus、onHover 和 onClick 反馈焦点与指针操作，
+ 连接码的单行编辑器。参数 code 绑定当前输入，onFocus 和 onClick 分别反馈焦点变化和点击，
  onCommand 处理下拉框和回车。保留系统的选区、复制粘贴和输入法编辑。
  */
 struct ConnectionCodeEditor: NSViewRepresentable {
     @Binding var code: String
     let onFocus: (Bool) -> Void
-    let onHover: (Bool) -> Void
     let onClick: () -> Void
     let onCommand: (Selector) -> Bool
 
@@ -25,7 +24,6 @@ struct ConnectionCodeEditor: NSViewRepresentable {
         field.placeholderString = "6 位验证码"
         field.setAccessibilityLabel("连接码")
         field.cell?.usesSingleLineMode = true
-        field.addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInKeyWindow, .mouseEnteredAndExited], owner: field))
         return field
     }
 
@@ -33,7 +31,6 @@ struct ConnectionCodeEditor: NSViewRepresentable {
     func updateNSView(_ field: Field, context: Context) {
         field.onEdit = { code = $0 }
         field.onFocus = onFocus
-        field.onHover = onHover
         field.onClick = onClick
         field.onCommand = onCommand
         let editor = field.currentEditor() as? NSTextView
@@ -45,26 +42,13 @@ struct ConnectionCodeEditor: NSViewRepresentable {
         }
     }
 
-    /** 系统文本框及其编辑委托。点击时可展开历史，但悬停和展示历史都不占用键盘焦点。 */
+    /** 系统文本框及其编辑委托。原生点击和文本编辑分别通知外层，自动取得焦点只更新边框。 */
     final class Field: NSTextField, NSTextFieldDelegate {
         var onEdit: ((String) -> Void)?
         var onFocus: ((Bool) -> Void)?
-        var onHover: ((Bool) -> Void)?
         var onClick: (() -> Void)?
         var onCommand: ((Selector) -> Bool)?
         private var clickMonitor: Any?
-
-        /** 原生跟踪区收到移入 event 时仅展示历史；无返回值，不改变编辑状态。 */
-        override func mouseEntered(with event: NSEvent) {
-            super.mouseEntered(with: event)
-            onHover?(true)
-        }
-
-        /** 原生跟踪区收到移出 event 时通知外层，可继续移入紧邻的列表。无返回值。 */
-        override func mouseExited(with event: NSEvent) {
-            super.mouseExited(with: event)
-            onHover?(false)
-        }
 
         /** 从旧窗口移走时注销该窗口中的点击监听。参数 newWindow 是下一窗口，可能为空。 */
         override func viewWillMove(toWindow newWindow: NSWindow?) {
