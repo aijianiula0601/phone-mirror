@@ -14,6 +14,11 @@ import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.database.ContentObserver
 import android.hardware.display.DisplayManager
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -65,6 +70,14 @@ class MirrorService : Service() {
     @Volatile private var window = ReconnectWindow(SystemClock::elapsedRealtime)
     private var stopSettingsListener: (() -> Unit)? = null
     private val checkDeadline = Runnable { updateSession() }
+    private var watchingNetwork = false
+    private val networkChanges = object : ConnectivityManager.NetworkCallback() {
+        /** 局域网地址变化时刷新首页。参数由系统提供，无返回值；套接字监听所有本机地址，可继续使用。 */
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = updateHost()
+
+        /** 网络失去时重新选取可用地址。参数 network 是刚失去的网络，无返回值。 */
+        override fun onLost(network: Network) = updateHost()
+    }
 
     /** 监听熄屏、亮屏和解锁。广播只是重新检查的信号，真正的锁屏以系统键盘锁状态为准。 */
     private val screenOffReceiver = object : BroadcastReceiver() {
@@ -96,6 +109,7 @@ class MirrorService : Service() {
         /** 参数 selfChange 来自系统设置通知；只检查本应用的授权状态。 */
         override fun onChange(selfChange: Boolean) {
             if (!closed.get() && !MirrorAccessibilityService.isEnabled(this@MirrorService)) {
+                PermanentStandby.clear(this@MirrorService)
                 shutdown("手机已关闭「允许电脑操作」，投屏已停止")
             }
         }
@@ -105,22 +119,26 @@ class MirrorService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /** 处理页面开始、显式停止和系统恢复。参数由系统提供，服务运行时返回可重建标志；重建只接受持久授权。 */
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startAsForeground()
-        if (intent == null) {
-            shutdown("投屏被系统停掉了，再点一次开始")
-            return START_NOT_STICKY
-        }
-        if (intent.action == ACTION_STOP) {
+        if (intent?.action == ACTION_STOP) {
+            PermanentStandby.clear(this)
             shutdown()
             return START_NOT_STICKY
         }
         if (MirrorState.running && !closed.get()) {
             AppLog.info("已经在投屏，忽略重复开始")
+            return START_STICKY
+        }
+        val start = if (intent == null || intent.action == ACTION_RESTORE) PermanentStandby.read(this) else intent
+        if (start == null) {
+            shutdown()
             return START_NOT_STICKY
         }
-        begin(intent)
-        return START_NOT_STICKY
+        begin(start)
+        // 用户可能在同一次服务运行时改成永久；即使收到系统的空 Intent 也必须重新核对授权。
+        return if (MirrorState.running) START_STICKY else START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -140,7 +158,8 @@ class MirrorService : Service() {
      */
     private fun begin(intent: Intent) {
         val host = NetAddresses.preferredIpv4()
-        if (host == null) {
+        val permanent = ReconnectSettings.minutes(this) == ReconnectSettings.PERMANENT
+        if (host == null && !permanent) {
             shutdown("没找到 Wi-Fi 地址，先和 Mac 连同一个网络")
             return
         }
@@ -150,19 +169,30 @@ class MirrorService : Service() {
             shutdown("没有选择要共享的应用")
             return
         }
+        if (!MirrorAccessibilityService.isEnabled(this)) {
+            PermanentStandby.clear(this)
+            shutdown("手机已关闭「允许电脑操作」，投屏已停止")
+            return
+        }
         // ------------ 取出固定验证码并开始投屏 ---------------
         val code = CodeStore.code(this)
         closed.set(false)
         val session = ReconnectWindow(SystemClock::elapsedRealtime)
         window = session
         stopSettingsListener = ReconnectSettings.listen(this) {
-            session.configure(ReconnectSettings.minutes(this))
+            val minutes = ReconnectSettings.minutes(this)
+            session.configure(minutes)
+            if (minutes == ReconnectSettings.PERMANENT && session.available()) {
+                PermanentStandby.save(this, shareAll, shared)
+            } else {
+                PermanentStandby.clear(this)
+            }
             updateSession()
         }
         session.configure(ReconnectSettings.minutes(this))
         autoHomed = false
         MirrorState.running = true
-        MirrorState.host = host
+        MirrorState.host = host.orEmpty()
         MirrorState.port = 0
         MirrorState.reconnectDeadlineElapsed = 0
         MirrorState.clientConnected = false
@@ -188,7 +218,9 @@ class MirrorService : Service() {
                 onSizeChanged = { width, height -> server?.sendScreen(width, height) },
             )
             capturer = frameCapturer
-            if (!frameCapturer.start()) {
+            // 开机时辅助功能设置已启用，但系统可能晚于前台服务绑定它；绑定回调会启动截图。
+            val awaitingAccess = permanent && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && MirrorAccessibilityService.instance == null
+            if (!awaitingAccess && !frameCapturer.start()) {
                 shutdown("画面采集没有启动。请确认已打开「允许电脑操作」，并关掉再打开一次")
                 return
             }
@@ -202,8 +234,9 @@ class MirrorService : Service() {
                     synchronized(session) {
                         when {
                             closed.get() || !connectionOpen() || !session.available() -> session.endReason ?: "连接已结束"
-                            !session.recovering && !screenUnlocked() -> "请先在手机上亮屏并解锁，再连接"
-                            !session.recovering && MirrorAccessibilityService.instance == null -> "请在手机上打开「允许电脑操作」"
+                            !session.recovering && !session.allowsLockedConnection() && !screenUnlocked() -> "请先在手机上亮屏并解锁，再连接"
+                            !session.recovering && MirrorAccessibilityService.instance == null &&
+                                !(session.allowsLockedConnection() && MirrorAccessibilityService.isEnabled(this)) -> "请在手机上打开「允许电脑操作」"
                             prepare -> if (session.propose()) null else "已有投屏会话，请从原电脑恢复"
                             !session.connect(resume) -> session.endReason ?: "原连接凭证不匹配，请在手机上重新开始投屏"
                             else -> {
@@ -232,15 +265,34 @@ class MirrorService : Service() {
             server = controlServer
             MirrorState.port = port
             MirrorState.publish()
-            val responder = DiscoveryResponder(code) { if (session.available()) controlServer.port else 0 }
+            val responder = DiscoveryResponder(code) { if (session.available() && NetAddresses.preferredIpv4() != null) controlServer.port else 0 }
             responder.start()
             discovery = responder
             MirrorAccessibilityService.onAvailabilityChanged = { onControlAvailabilityChanged() }
             BankGuard.onChanged = { server?.refreshPrivacy() }
+            // ------------ 局域网可晚于开机或授权就绪，保留待机并更新显示的地址 ---------------
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                .build()
+            getSystemService(ConnectivityManager::class.java).registerNetworkCallback(request, networkChanges, mainHandler)
+            watchingNetwork = true
+            if (permanent) PermanentStandby.save(this, shareAll, shared)
             AppLog.info("------------- 验证码已就绪，等待 Mac -------------")
         } catch (error: Exception) {
             AppLog.error("投屏启动失败", error)
             shutdown("投屏启动失败：${error.message ?: "未知原因"}")
+        }
+    }
+
+    /** 在主线程更新显示及握手使用的局域网地址。无参数、无返回值，局域网暂时消失时保留前台服务。 */
+    private fun updateHost() {
+        if (closed.get()) return
+        val host = NetAddresses.preferredIpv4().orEmpty()
+        if (MirrorState.host != host) {
+            MirrorState.host = host
+            MirrorState.publish()
+            AppLog.info("------------- 局域网地址已更新 ${host.ifEmpty { "等待网络" }} -------------")
         }
     }
 
@@ -299,7 +351,7 @@ class MirrorService : Service() {
         MirrorState.reconnectDeadlineElapsed = deadline
         MirrorState.publish()
         getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(connected))
-        if (deadline > 0 || window.recovering) {
+        if (!connected) {
             releaseQuietly { wakeLock?.let { if (it.isHeld) it.release() } }
             if (deadline > 0) {
                 val remaining = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0)
@@ -367,9 +419,11 @@ class MirrorService : Service() {
     /** 投屏过程中「允许电脑操作」被打开或关掉：告诉电脑，并把 Mac 选的亮度补上。 */
     private fun onControlAvailabilityChanged() {
         if (MirrorAccessibilityService.instance == null && !MirrorAccessibilityService.isEnabled(this)) {
+            PermanentStandby.clear(this)
             shutdown("手机已关闭「允许电脑操作」，投屏已停止")
             return
         }
+        if (MirrorAccessibilityService.instance != null) capturer?.start()
         server?.sendControl(MirrorAccessibilityService.instance != null)
         server?.refreshPrivacy()
         ScreenBrightness.apply(this, brightnessWanted)
@@ -388,6 +442,10 @@ class MirrorService : Service() {
         MirrorAccessibilityService.inputSession = null
         MirrorAccessibilityService.onAvailabilityChanged = null
         unregisterScreenOff()
+        if (watchingNetwork) {
+            getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networkChanges)
+            watchingNetwork = false
+        }
         window.stop(error)
         stopSettingsListener?.invoke()
         stopSettingsListener = null
@@ -463,6 +521,7 @@ class MirrorService : Service() {
         )
         val text = when {
             connected -> "电脑已连上。屏幕很暗的话，是在 Mac 上把亮度调低了"
+            window.allowsLockedConnection() -> "永久待机，等待电脑连接"
             window.recovering -> "网络中断，正在等待原电脑自动恢复"
             window.deadline > 0 -> "限时等待电脑重连，点「停止」可立即结束"
             else -> "等待电脑输入验证码"
@@ -509,7 +568,6 @@ class MirrorService : Service() {
                 "phonemirror:screen",
             )
             screen.setReferenceCounted(false)
-            screen.acquire()
             wakeLock = screen
             val cpu = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "phonemirror:cpu")
             cpu.setReferenceCounted(false)
@@ -561,6 +619,7 @@ class MirrorService : Service() {
 
     companion object {
         const val ACTION_STOP = "com.phonemirror.app.STOP"
+        internal const val ACTION_RESTORE = "com.phonemirror.app.RESTORE"
         const val EXTRA_PACKAGES = "packages"
         const val EXTRA_SHARE_ALL = "shareAll"
         private const val CHANNEL_ID = "phonemirror"

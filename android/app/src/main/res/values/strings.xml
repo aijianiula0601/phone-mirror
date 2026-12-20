@@ -19,6 +19,7 @@
     <string name="reconnect_title">重连时限</string>
     <string name="reconnect_done">完成</string>
     <string name="reconnect_off">关闭</string>
+    <string name="reconnect_permanent">永久</string>
     <string name="reconnect_minutes">%1$d 分钟</string>
     <string name="reconnect_countdown">%1$02d:%2$02d</string>
     <string name="pick_title">选择要共享的应用</string>

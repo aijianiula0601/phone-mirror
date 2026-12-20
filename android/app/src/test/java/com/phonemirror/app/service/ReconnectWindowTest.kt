@@ -146,4 +146,91 @@ class ReconnectWindowTest {
         assertTrue(window.connect())
         assertFalse(old == window.sessionInfo()?.substringBefore('\n'))
     }
+
+    /** 永久排在 60 分钟之后，主动断开多次也不计时；手机明确停止后即失效。无参数、无返回值。 */
+    @Test fun permanentAllowsRepeatedConnectionsWithoutDeadlineUntilStopped() {
+        assertEquals(listOf(60, ReconnectSettings.PERMANENT), ReconnectSettings.durations.takeLast(2))
+        assertFalse(window.allowsLockedConnection())
+        window.configure(ReconnectSettings.PERMANENT)
+        assertTrue(window.allowsLockedConnection())
+        repeat(2) {
+            assertTrue(window.connect())
+            assertFalse(window.propose())
+            window.waitForReconnect("电脑已断开", intentional = true)
+            now += 365L * 24 * 60 * minute
+            assertEquals(0L, window.deadline)
+            assertTrue(window.allowsLockedConnection())
+        }
+        window.stop("手机已停止")
+        window.configure(ReconnectSettings.PERMANENT)
+        assertFalse(window.allowsLockedConnection())
+        assertFalse(window.connect())
+    }
+
+    /** 从有限改为永久再改回分钟数时仍按原断开时刻到期。过期的握手不能借永久设置恢复。无参数、无返回值。 */
+    @Test fun switchingToPermanentAndBackUsesOriginalDisconnectTime() {
+        window.configure(5)
+        assertTrue(window.connect())
+        val disconnected = now
+        window.waitForReconnect("主动断开", intentional = true)
+        now += minute
+        window.configure(ReconnectSettings.PERMANENT)
+        assertEquals(0L, window.deadline)
+        now += 5 * minute
+        assertTrue(window.propose())
+        val proposed = requireNotNull(window.sessionInfo()).substringBefore('\n')
+        window.configure(10)
+        assertEquals(disconnected + 10 * minute, window.deadline)
+        now = window.deadline
+        window.configure(ReconnectSettings.PERMANENT)
+        assertFalse(window.connect(proposed))
+        assertFalse(window.allowsLockedConnection())
+    }
+
+    /** 永久等待期间选择关闭立即撤销；模拟单调时钟从零开始以覆盖等待起点边界。无参数、无返回值。 */
+    @Test fun disablingPermanentImmediatelyClosesTheWindow() {
+        now = 0
+        window.configure(ReconnectSettings.PERMANENT)
+        assertTrue(window.connect())
+        window.waitForReconnect("主动断开", intentional = true)
+        window.configure(0)
+        assertFalse(window.available())
+        assertFalse(window.propose())
+    }
+
+    /** 永久模式下的意外掉线允许重新配对，未确认前不抢占原票据，换票后不能用旧票据恢复。无参数、无返回值。 */
+    @Test fun permanentNetworkRecoveryKeepsTheOldTicketUntilFreshPairingSucceeds() {
+        window.configure(ReconnectSettings.PERMANENT)
+        assertTrue(window.connect())
+        val original = requireNotNull(window.sessionInfo()).substringBefore('\n')
+        window.waitForReconnect("网络中断", intentional = false)
+        assertTrue(window.propose())
+        val abandoned = requireNotNull(window.sessionInfo()).substringBefore('\n')
+        assertFalse(abandoned == original)
+        assertTrue(window.connect(original))
+        assertFalse(window.connect(abandoned))
+
+        window.waitForReconnect("网络中断", intentional = false)
+        assertTrue(window.propose())
+        val replacement = requireNotNull(window.sessionInfo()).substringBefore('\n')
+        assertFalse(window.connect(abandoned))
+        assertTrue(window.connect(replacement))
+        window.waitForReconnect("网络中断", intentional = false)
+        assertFalse(window.connect(original))
+        assertTrue(window.connect(replacement))
+    }
+
+    /** 在永久模式候选票据尚未确认时恢复有限时长，网络中断仅允许原电脑继续。无参数、无返回值。 */
+    @Test fun leavingPermanentDuringPairingReservesNetworkRecoveryForTheOriginalTicket() {
+        window.configure(ReconnectSettings.PERMANENT)
+        assertTrue(window.connect())
+        val original = requireNotNull(window.sessionInfo()).substringBefore('\n')
+        window.waitForReconnect("网络中断", intentional = false)
+        assertTrue(window.propose())
+        val proposed = requireNotNull(window.sessionInfo()).substringBefore('\n')
+        window.configure(1)
+        assertFalse(window.connect(proposed))
+        assertFalse(window.connect())
+        assertTrue(window.connect(original))
+    }
 }

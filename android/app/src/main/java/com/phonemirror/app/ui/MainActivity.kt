@@ -22,6 +22,7 @@ import com.phonemirror.app.net.NetAddresses
 import com.phonemirror.app.service.CodeStore
 import com.phonemirror.app.service.MirrorService
 import com.phonemirror.app.service.MirrorState
+import com.phonemirror.app.service.PermanentStandby
 import com.phonemirror.app.service.ReconnectSettings
 import com.phonemirror.app.service.ShareSession
 import com.phonemirror.app.util.AppLog
@@ -40,25 +41,23 @@ class MainActivity : AppCompatActivity() {
     private lateinit var toggleButton: MaterialButton
     private lateinit var reconnectButton: MaterialButton
     private var reconnectDialog: AlertDialog? = null
+    private var shareModeDialog: AlertDialog? = null
     private val reconnectTick = Runnable { renderReconnectButton() }
     private var stopListen: (() -> Unit)? = null
 
-    /** 这次准备共享的应用。选完之后才去申请录屏。共享整个屏幕时是空的。 */
-    private var pendingPackages = arrayListOf<String>()
-    /** true 表示这次共享整个屏幕。 */
-    private var pendingShareAll = false
+    /** 首次从设置开启永久待机时，等用户选完共享范围才保存该选项。 */
+    private var pendingPermanent = false
 
     private val pickLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         val packages = result.data?.getStringArrayListExtra(AppPickActivity.EXTRA_PACKAGES)
         if (result.resultCode != RESULT_OK || packages.isNullOrEmpty()) {
+            pendingPermanent = false
             MirrorState.lastError = "先选择要共享的应用，再开始投屏"
             render()
             return@registerForActivityResult
         }
-        pendingPackages = packages
-        pendingShareAll = false
         ShareSession.chooseApps(packages)
         startSharing()
     }
@@ -89,6 +88,8 @@ class MainActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.appInfoButton).setOnClickListener {
             openAppInfo()
         }
+        pendingPermanent = savedInstanceState?.getBoolean(STATE_PENDING_PERMANENT) == true
+        if (savedInstanceState?.getBoolean(STATE_SHARE_MODE_DIALOG) == true) chooseShareMode()
         if (savedInstanceState?.getBoolean(STATE_RECONNECT_DIALOG) == true) chooseReconnectDuration()
         autoStartIfAsked(intent)
     }
@@ -101,6 +102,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         stopListen = MirrorState.listen { render() }
+        PermanentStandby.restore(this)
         render()
     }
 
@@ -116,15 +118,18 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
     }
 
-    /** 记录设置弹窗是否打开。参数 outState 由系统保留，旋转屏幕后恢复时长选择框。无返回值。 */
+    /** 把当前选择步骤写入 outState。无返回值；旋转或进程重建后仍须由用户确认共享范围。 */
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean(STATE_RECONNECT_DIALOG, reconnectDialog?.isShowing == true)
+        outState.putBoolean(STATE_SHARE_MODE_DIALOG, shareModeDialog?.isShowing == true)
+        outState.putBoolean(STATE_PENDING_PERMANENT, pendingPermanent)
     }
 
     /** 释放绑定到当前页面窗口的设置弹窗。无参数、无返回值，页面重建后使用新窗口。 */
     override fun onDestroy() {
         reconnectDialog?.dismiss()
+        shareModeDialog?.dismiss()
         super.onDestroy()
     }
 
@@ -138,9 +143,10 @@ class MainActivity : AppCompatActivity() {
         if (!MirrorState.running) startMirror()
     }
 
-    /** 先确认网络，再要通知权限，然后让用户选共享方式。 */
-    private fun startMirror() {
-        if (NetAddresses.preferredIpv4() == null) {
+    /** 申请通知权限并选择共享范围。enablePermanent 表示正在从设置开启永久待机，可离线准备。无返回值。 */
+    private fun startMirror(enablePermanent: Boolean = false) {
+        pendingPermanent = enablePermanent
+        if (!enablePermanent && ReconnectSettings.minutes(this) != ReconnectSettings.PERMANENT && NetAddresses.preferredIpv4() == null) {
             MirrorState.lastError = "没连上 Wi-Fi，先和 Mac 连同一个网络"
             render()
             return
@@ -160,35 +166,30 @@ class MainActivity : AppCompatActivity() {
      * 共享某些应用放在前面。选它才进入选应用页，而且可以勾多个。
      */
     private fun chooseShareMode() {
-        MaterialAlertDialogBuilder(this)
+        shareModeDialog = MaterialAlertDialogBuilder(this)
             .setTitle(getString(R.string.share_mode_title))
             .setItems(
                 arrayOf(getString(R.string.share_some_apps), getString(R.string.share_whole_screen)),
             ) { _, which ->
-                if (which == 0) startShareApps() else startShareAll()
+                if (ensureAccessibility()) {
+                    if (which == 0) {
+                        pickLauncher.launch(Intent(this, AppPickActivity::class.java))
+                    } else {
+                        ShareSession.chooseAll()
+                        startSharing()
+                    }
+                }
             }
-            .setNegativeButton(getString(R.string.share_cancel), null)
+            .setNegativeButton(R.string.share_cancel) { _, _ -> pendingPermanent = false }
+            .setOnCancelListener { pendingPermanent = false }
+            .setOnDismissListener { shareModeDialog = null }
             .show()
-    }
-
-    /** 选了共享某些应用。要先打开允许电脑操作，才能截屏并认出当前是哪个应用。 */
-    private fun startShareApps() {
-        if (!ensureAccessibility()) return
-        pickLauncher.launch(Intent(this, AppPickActivity::class.java))
-    }
-
-    /** 选了共享整个屏幕，直接开始共享，不再弹出系统选择页。 */
-    private fun startShareAll() {
-        if (!ensureAccessibility()) return
-        pendingShareAll = true
-        pendingPackages = arrayListOf()
-        ShareSession.chooseAll()
-        startSharing()
     }
 
     /** 没打开允许电脑操作时，截不了屏，也不能认出当前应用。 */
     private fun ensureAccessibility(): Boolean {
         if (MirrorAccessibilityService.isEnabled(this)) return true
+        pendingPermanent = false
         MirrorState.lastError = "先打开「允许电脑操作」，才能开始共享"
         render()
         return false
@@ -196,6 +197,10 @@ class MainActivity : AppCompatActivity() {
 
     /** 按刚才选好的方式直接开始投屏。不再弹出系统的录屏选择页。 */
     private fun startSharing() {
+        if (pendingPermanent) {
+            ReconnectSettings.setMinutes(this, ReconnectSettings.PERMANENT)
+            pendingPermanent = false
+        }
         val serviceIntent = Intent(this, MirrorService::class.java).apply {
             putStringArrayListExtra(MirrorService.EXTRA_PACKAGES, ShareSession.packages)
             putExtra(MirrorService.EXTRA_SHARE_ALL, ShareSession.shareAll)
@@ -212,25 +217,36 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * 打开重连时限选择框，选中后保存并刷新首页。无参数、无返回值。
-     * 选中时立即生效，点「完成」关闭弹窗。修改设置本身不会开始投屏。
+     * 当前没有投屏时，选择「永久」会直接进入共享范围选择。取消选择会保留原有时限。
      */
     private fun chooseReconnectDuration() {
         val options = ReconnectSettings.durations
         val selected = options.indexOf(ReconnectSettings.minutes(this))
         reconnectDialog = MaterialAlertDialogBuilder(this)
             .setTitle(R.string.reconnect_title)
-            .setSingleChoiceItems(options.map(::durationLabel).toTypedArray(), selected) { _, index ->
-                ReconnectSettings.setMinutes(this, options[index])
-                render()
+            .setSingleChoiceItems(options.map(::durationLabel).toTypedArray(), selected) { dialog, index ->
+                val minutes = options[index]
+                if (minutes == ReconnectSettings.PERMANENT && !MirrorState.running) {
+                    dialog.dismiss()
+                    startMirror(enablePermanent = true)
+                } else {
+                    if (minutes != ReconnectSettings.PERMANENT) PermanentStandby.clear(this)
+                    ReconnectSettings.setMinutes(this, minutes)
+                    render()
+                }
             }
             .setPositiveButton(R.string.reconnect_done, null)
             .setOnDismissListener { reconnectDialog = null }
             .show()
     }
 
-    /** 将 minutes 转为页面上的时长文字并返回；0 表示关闭。 */
+    /** 将设置值 minutes 转为按钮或选项文字；0 显示关闭，永久待机显示「永久」。 */
     private fun durationLabel(minutes: Int): String {
-        return if (minutes == 0) getString(R.string.reconnect_off) else getString(R.string.reconnect_minutes, minutes)
+        return when (minutes) {
+            0 -> getString(R.string.reconnect_off)
+            ReconnectSettings.PERMANENT -> getString(R.string.reconnect_permanent)
+            else -> getString(R.string.reconnect_minutes, minutes)
+        }
     }
 
     /**
@@ -265,7 +281,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val port = if (MirrorState.port > 0) ":${MirrorState.port}" else ""
-        ipText.text = "Mac 找不到手机时，手动填 ${MirrorState.host}$port"
+        ipText.text = if (MirrorState.host.isEmpty()) "等待 Wi-Fi" else "Mac 找不到手机时，手动填 ${MirrorState.host}$port"
         toggleButton.text = getString(R.string.stop)
     }
 
@@ -295,5 +311,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_AUTO_START = "autoStart"
         private const val STATE_RECONNECT_DIALOG = "reconnectDialog"
+        private const val STATE_SHARE_MODE_DIALOG = "shareModeDialog"
+        private const val STATE_PENDING_PERMANENT = "pendingPermanent"
     }
 }

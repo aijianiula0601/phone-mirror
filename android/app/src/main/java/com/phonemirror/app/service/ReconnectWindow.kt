@@ -4,11 +4,12 @@ import java.util.UUID
 
 /**
  * 管理一次手机手动开始的授权。参数 now 返回单调时钟毫秒数，票据和时限都只存在内存。
- * 电脑主动离开可按设置重新配对；意外丢线只接受原会话的票据。锁屏和通话不改变授权。
+ * 电脑主动离开可按设置重新配对。意外丢线保留原票据，选了永久也允许凭验证码重新配对。
  */
 internal class ReconnectWindow(private val now: () -> Long) {
     private var minutes = 0
-    private var waitingSince = 0L
+    /** 最近一次主动断开时间。永久等待也保留这个值，以便改回有限时长时重新计算。 */
+    private var waitingSince: Long? = null
     private var ticket: String? = null
     private var candidate: String? = null
     @Volatile var deadline = 0L
@@ -20,25 +21,28 @@ internal class ReconnectWindow(private val now: () -> Long) {
     @Volatile var endReason: String? = null
         private set
 
-    /** 修改时限。参数 value 为分钟数；等待中从原断线时刻重算，已经到期的授权不会恢复。 */
+    /** 从 value 设置分钟数、关闭或永久。无返回值，主动断开后的修改从原断开时刻重算，过期后改设置不能复活授权。 */
     @Synchronized fun configure(value: Int) {
         if (!available()) return
         minutes = value
-        if (deadline > 0) {
-            deadline = waitingSince + minutes * 60_000L
-            if (now() >= deadline) stop("重连时间已结束，请在手机上重新开始投屏")
-        }
+        if (recovering && value != ReconnectSettings.PERMANENT) candidate = null
+        val since = waitingSince ?: return
+        deadline = if (value == ReconnectSettings.PERMANENT) 0L else since + value * 60_000L
+        if (value != ReconnectSettings.PERMANENT && now() >= deadline) stop("重连时间已结束，请在手机上重新开始投屏")
     }
 
-    /** 在现有手机授权下为首个握手生成候选票据。返回 false 表示已有会话或期限已到；不改变等待时限。 */
+    /** 无参数，返回当前永久授权是否允许锁屏时建立连接。画面和输入仍须遵守屏幕共享限制。 */
+    @Synchronized fun allowsLockedConnection(): Boolean = minutes == ReconnectSettings.PERMANENT && available()
+
+    /** 为已验证验证码的新握手生成候选票据。无参数，不改变截止时间；已有连接或授权不符时返回 false。 */
     @Synchronized fun propose(): Boolean {
-        if (!available() || connected || recovering) return false
+        if (!available() || connected || (recovering && minutes != ReconnectSettings.PERMANENT)) return false
         candidate = UUID.randomUUID().toString()
         return true
     }
 
-    /** 返回活动或候选票据；第二行 0 表示同一会话在两个进程存活期间可恢复。禁止持久化或记录票据。 */
-    @Synchronized fun sessionInfo(): String? = (ticket ?: candidate)?.let { "$it\n0" }
+    /** 无参数。握手时返回候选票据，连接后返回已确认票据。第二行 0 表示不计时，票据不得持久化或记录。 */
+    @Synchronized fun sessionInfo(): String? = (candidate ?: ticket)?.let { "$it\n0" }
 
     /** 检查发现或鉴权是否仍有效。无参数，返回 false 时本次授权已永久结束。 */
     @Synchronized fun available(): Boolean {
@@ -49,12 +53,17 @@ internal class ReconnectWindow(private val now: () -> Long) {
     /** 接受新配对或原会话恢复。参数 resume 是原电脑持有的票据；返回 false 时不改动截止和票据。 */
     @Synchronized fun connect(resume: String? = null): Boolean {
         if (!available() || connected) return false
-        if (recovering && (resume == null || resume != ticket)) return false
-        if (!recovering && resume != null && resume != candidate) return false
-        if (!recovering) ticket = resume ?: UUID.randomUUID().toString()
+        val originalPeer = recovering && resume != null && resume == ticket
+        if (!originalPeer) {
+            if (recovering && minutes != ReconnectSettings.PERMANENT) return false
+            if (resume != null && resume != candidate) return false
+            // 永久模式下，只有新握手成功才轮换票据；候选连接半途失败时原电脑仍可恢复。
+            ticket = resume ?: UUID.randomUUID().toString()
+        }
         candidate = null
         connected = true
         recovering = false
+        waitingSince = null
         deadline = 0
         return true
     }
@@ -74,7 +83,7 @@ internal class ReconnectWindow(private val now: () -> Long) {
             return
         }
         waitingSince = now()
-        deadline = waitingSince + minutes * 60_000L
+        configure(minutes)
     }
 
     /** 撤销授权。参数 reason 给手机页面显示；旧票据、延迟断线回调和更改设置都不能重新授权。 */
@@ -82,6 +91,7 @@ internal class ReconnectWindow(private val now: () -> Long) {
         if (endReason == null) endReason = reason
         ticket = null
         candidate = null
+        waitingSince = null
         connected = false
         recovering = false
         deadline = 0
