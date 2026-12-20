@@ -29,6 +29,8 @@ class ControlServer(
 ) {
     private val running = AtomicBoolean(false)
     private val authed = AtomicBoolean(false)
+    /** 正在接待一台电脑。第二台连上来时直接拒掉，避免把已经连上的那台挤掉。 */
+    private val serving = AtomicBoolean(false)
     private val latestFrame = AtomicReference<ByteArray?>(null)
     private val writer = Executors.newSingleThreadExecutor()
     private var serverSocket: ServerSocket? = null
@@ -179,7 +181,23 @@ class ControlServer(
                 if (running.get()) AppLog.error("等待电脑时中断", error)
                 break
             }
-            handleClient(socket)
+            if (!serving.compareAndSet(false, true)) {
+                AppLog.info("已经有电脑连着，拒绝另一条连接")
+                try {
+                    socket.close()
+                } catch (error: Exception) {
+                    AppLog.error("拒绝多余连接失败", error)
+                }
+                continue
+            }
+            // 接待放在单独线程，这边才能继续 accept，把多出来的连接立刻拒掉
+            Thread({
+                try {
+                    handleClient(socket)
+                } finally {
+                    serving.set(false)
+                }
+            }, "pm-client").start()
         }
     }
 
@@ -207,7 +225,11 @@ class ControlServer(
             socket.soTimeout = 15000
             authed.set(true)
             sessionAuthed = true
-            onConnectionChanged(true)
+            try {
+                onConnectionChanged(true)
+            } catch (error: Exception) {
+                AppLog.error("通知电脑已连上失败", error)
+            }
             val (width, height) = sizeProvider()
             if (width > 0 && height > 0) {
                 writeMessage(Protocol.TYPE_SCREEN, Protocol.screenPayload(width, height))

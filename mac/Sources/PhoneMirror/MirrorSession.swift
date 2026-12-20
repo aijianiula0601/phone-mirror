@@ -15,6 +15,9 @@ enum MirrorPhase {
  注意：同时只连一台手机。connect 和 disconnect 只在主线程调用。
  */
 final class MirrorSession: ObservableObject {
+    /** 整个应用共用这一条会话，避免开出两个窗口时互相把连接掐掉。 */
+    static let shared = MirrorSession()
+
     @Published var phase = MirrorPhase.idle
     @Published var status = ""
     @Published var frame: NSImage?
@@ -44,6 +47,8 @@ final class MirrorSession: ObservableObject {
             return
         }
         let host = manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 已经在找手机或已经连上时，不要再开一条连接，否则手机会把上一条当成断开
+        if phase == .connecting || phase == .connected { return }
         let generation = restart()
         phase = .connecting
         status = host.isEmpty ? "正在找手机…" : "正在连接 \(host)…"
@@ -243,15 +248,21 @@ final class MirrorSession: ObservableObject {
                 }
                 log.info("------------- 已连到 \(endpoint.host, privacy: .public)，发送验证码 -------------")
                 link.send(type: Protocol.hello, payload: Data(code.utf8))
-                // 手机默认用自己的亮度，上次在这里调过的话，一连上就补上
-                if let saved = UserDefaults.standard.object(forKey: Self.brightnessKey) as? Double, saved >= 0 {
-                    link.send(type: Protocol.brightness, payload: Data([UInt8(min(100, saved))]))
-                }
                 keepAlive(link)
+                var brightnessSent = false
                 // ------------ 一直收消息，直到断开 ---------------
                 while true {
                     let (type, payload) = try link.receive()
-                    if type == Protocol.screen { reachedPhone = true }
+                    if type == Protocol.screen {
+                        reachedPhone = true
+                        // 验证码通过后再补上次调过的亮度，避免握手还没完就改手机屏幕
+                        if !brightnessSent {
+                            brightnessSent = true
+                            if let saved = UserDefaults.standard.object(forKey: Self.brightnessKey) as? Double, saved >= 0 {
+                                link.send(type: Protocol.brightness, payload: Data([UInt8(min(100, saved))]))
+                            }
+                        }
+                    }
                     try handle(type: type, payload: payload, generation: generation)
                 }
             } catch LinkError.rejected(let message) {

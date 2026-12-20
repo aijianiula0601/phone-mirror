@@ -6,7 +6,7 @@ import SwiftUI
  注意：验证码和手动 IP 会记下来，下次打开直接自动连。
  */
 struct ContentView: View {
-    @StateObject private var session = MirrorSession()
+    @ObservedObject private var session = MirrorSession.shared
     @AppStorage("code") private var code = ""
     @AppStorage("manualHost") private var manualHost = ""
 

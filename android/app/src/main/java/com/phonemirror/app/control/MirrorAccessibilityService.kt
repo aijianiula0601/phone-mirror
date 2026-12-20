@@ -62,7 +62,7 @@ class MirrorAccessibilityService : AccessibilityService() {
     /**
      * 用一个看不见的小窗口改这块屏幕的亮度。三星要靠这个，只改系统设置屏幕往往不变。
      * 参数 level 是 0 到 100。null 表示撤掉小窗口，亮度交还给系统。只在主线程调用。
-     * 注意：0% 用系统的最低亮度，屏幕接近全黑，但不会关屏，Mac 上还能继续看。荣耀不能走这条路，外面会拦住。
+     * 注意：0% 也要留一点亮度。写成 0 时，三星会直接关屏，Mac 一连上就会断开。荣耀不能走这条路，外面会拦住。
      */
     private fun applyOverlayBrightness(level: Int?) {
         val manager = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -85,12 +85,8 @@ class MirrorAccessibilityService : AccessibilityService() {
                     WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
                 PixelFormat.TRANSLUCENT,
             ).apply { gravity = Gravity.TOP or Gravity.START }
-            // 0% 用系统认定的最低亮度，看起来接近黑屏。再写成 0 有的手机会直接关屏，投屏就停了
-            params.screenBrightness = if (level <= 0) {
-                WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_OFF
-            } else {
-                (level.coerceAtMost(100) / 100f)
-            }
+            // 0% 也留 0.02，看起来接近黑屏。BRIGHTNESS_OVERRIDE_OFF 就是 0，三星会关屏
+            params.screenBrightness = if (level <= 0) 0.02f else (level.coerceAtMost(100) / 100f)
             if (current == null) {
                 val view = View(this)
                 manager.addView(view, params)

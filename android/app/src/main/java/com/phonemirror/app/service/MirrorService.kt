@@ -51,12 +51,21 @@ class MirrorService : Service() {
     private var autoHomed = false
     /** 这次是不是要共享整个屏幕。 */
     private var shareAll = false
-    /** 手机锁屏时立刻停掉投屏，避免电脑在锁屏后还能自己连回来。 */
+    /** 手机锁屏时停掉投屏，避免电脑在锁屏后还能自己连回来。亮度调到最低时屏幕可能闪一下，要再确认一次。 */
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != Intent.ACTION_SCREEN_OFF) return
-            AppLog.info("------------- 手机锁屏，停止投屏 -------------")
-            shutdown("手机已锁屏，请重新开始投屏")
+            AppLog.info("------------- 手机屏幕灭了，确认是不是锁屏 -------------")
+            mainHandler.postDelayed({
+                if (closed.get()) return@postDelayed
+                val interactive = (getSystemService(POWER_SERVICE) as PowerManager).isInteractive
+                if (interactive) {
+                    AppLog.info("屏幕还亮着，继续投屏")
+                    return@postDelayed
+                }
+                AppLog.info("------------- 手机锁屏，停止投屏 -------------")
+                shutdown("手机已锁屏，请重新开始投屏")
+            }, 800)
         }
     }
     private var screenOffRegistered = false
