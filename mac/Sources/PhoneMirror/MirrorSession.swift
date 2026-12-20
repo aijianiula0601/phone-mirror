@@ -24,12 +24,16 @@ final class MirrorSession: ObservableObject {
     @Published var frame: NSImage?
     @Published var canControl = true
     @Published var notice: String?
+    /** 已经通过手机验证的连接码，最近一次使用的排在最前。 */
+    @Published private(set) var recentCodes: [String]
     /** 手机持续上报的锁屏、受限或只读原因。收到正常状态后才清掉。 */
     @Published private(set) var displayMessage: String?
     private var hideFrames = false
 
     /** 记住手机屏幕亮度用的名字，界面上的滑块和这里读的是同一个。存的是 0 到 100，负数表示不管，用手机自己的亮度。 */
     static let brightnessKey = "phoneBrightness"
+    private static let historyKey = "successfulConnectionCodes"
+    private let preferences: UserDefaults
 
     private let log = Logger(subsystem: "app.phonemirror.mac", category: "session")
     private let stateLock = NSLock()
@@ -40,6 +44,19 @@ final class MirrorSession: ObservableObject {
     private var sendingFiles = false
     /** 鼠标键盘的操作排队在这里发，网络卡住时不会把界面也卡住。 */
     private let outbox = DispatchQueue(label: "app.phonemirror.mac.outbox")
+
+    /** 从 preferences 读取本机的成功连接记录。旧版只保存输入框草稿，升级时保留原输入值。 */
+    init(preferences: UserDefaults = .standard) {
+        self.preferences = preferences
+        recentCodes = preferences.stringArray(forKey: Self.historyKey) ?? []
+    }
+
+    /** 把本次通过手机验证的 code 移到首位。无返回值，只在主线程处理有效会话，不把连接码写进日志。 */
+    private func rememberSuccessfulCode(_ code: String) {
+        guard recentCodes.first != code else { return }
+        recentCodes = [code] + recentCodes.filter { $0 != code }
+        preferences.set(recentCodes, forKey: Self.historyKey)
+    }
 
     /**
      按验证码连接。暂时找不到手机时退避重试，最多等 30 秒。
@@ -320,10 +337,11 @@ final class MirrorSession: ObservableObject {
                         keepAlive(link)
                         log.info("------------- 已通过手机验证，开始接收画面 -------------")
                         update(generation) {
+                            self.rememberSuccessfulCode(code)
                             self.phase = .connected
                             self.status = ""
                         }
-                        if let saved = UserDefaults.standard.object(forKey: Self.brightnessKey) as? Double, saved >= 0 {
+                        if let saved = preferences.object(forKey: Self.brightnessKey) as? Double, saved >= 0 {
                             link.send(type: Protocol.brightness, payload: Data([UInt8(min(100, saved))]))
                         }
                     } else if authenticated || type == Protocol.error {

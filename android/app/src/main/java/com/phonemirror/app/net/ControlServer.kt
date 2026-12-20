@@ -293,6 +293,11 @@ class ControlServer(
                 writeMessage(Protocol.TYPE_ERROR, "验证码不对".toByteArray(Charsets.UTF_8), peer)
                 return
             }
+            // 新网络的握手可能早于页面收到网络变化通知。从网卡复查，地址未就绪时让 Mac 继续恢复原会话。
+            if (NetAddresses.preferredIpv4() == null) {
+                writeMessage(Protocol.TYPE_BUSY, "手机正在等待局域网".toByteArray(Charsets.UTF_8), peer)
+                return
+            }
             // 新版 HELLO 的尾随换行是能力标记，旧版手机会 trim 后照常核对验证码。
             val provisional = helloType == Protocol.TYPE_HELLO && hello == "$code\n"
             val open = { running.get() && !socket.isClosed }

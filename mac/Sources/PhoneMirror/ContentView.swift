@@ -16,7 +16,7 @@ struct ContentView: View {
             if session.phase == .connected || session.phase == .recovering {
                 MirrorView(session: session)
             } else {
-                ConnectView(session: session, code: $code, manualHost: $manualHost, onConnect: connect)
+                ConnectView(session: session, code: $code, manualHost: $manualHost, recentCodes: session.recentCodes, onConnect: connect)
             }
         }
         .frame(minWidth: 400, minHeight: 640)

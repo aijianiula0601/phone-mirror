@@ -11,18 +11,21 @@ import com.phonemirror.app.util.AppLog
 object ReconnectSettings {
     private const val PREFS = "phonemirror"
     private const val KEY = "reconnectMinutes"
-    val durations = listOf(0, 1, 5, 10, 15, 30, 60)
+    /** 永久等待的持久化取值，与「关闭」使用的 0 区分。 */
+    const val PERMANENT = -1
+    val durations = listOf(0, 1, 5, 10, 15, 30, 60, PERMANENT)
 
-    /** 从 context 的应用存储读取时长，返回分钟数。首次使用或设置无效时返回 0，表示关闭。 */
+    /** 从 context 读取分钟数或 PERMANENT。首次使用或设置无效时返回 0，表示关闭。 */
     fun minutes(context: Context): Int {
         val value = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(KEY, 0)
         return if (value in durations) value else 0
     }
 
-    /** 用 context 保存选定的 minutes，返回 Unit。只接受页面提供的时长，0 表示立即结束等待。 */
+    /** 用 context 保存选定的 minutes。无返回值，只接受页面提供的分钟数、关闭或永久。 */
     fun setMinutes(context: Context, minutes: Int) {
         require(minutes in durations)
-        AppLog.info("------------- 设置断开后允许重连的时长为 ${minutes} 分钟 -------------")
+        val label = if (minutes == PERMANENT) "永久" else "${minutes} 分钟"
+        AppLog.info("------------- 设置断开后允许重连的时长为 ${label} -------------")
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putInt(KEY, minutes).apply()
     }
 
