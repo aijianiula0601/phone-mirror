@@ -32,6 +32,11 @@ object Protocol {
     const val TYPE_FILE_BEGIN = 16
     const val TYPE_FILE_CHUNK = 17
     const val TYPE_FILE_END = 18
+    const val TYPE_SESSION = 19
+    const val TYPE_RESUME = 20
+    const val TYPE_DISCONNECT = 21
+    const val TYPE_DISPLAY = 22
+    const val TYPE_BUSY = 23
 
     const val KEY_BACKSPACE = 1
     const val KEY_ENTER = 2

@@ -14,6 +14,8 @@ object MirrorState {
     @Volatile var host: String = ""
     @Volatile var port: Int = 0
     @Volatile var clientConnected: Boolean = false
+    /** 等待重连的截止时刻，以经过开机的毫秒数计；0 表示没有等待窗口。 */
+    @Volatile var reconnectDeadlineElapsed: Long = 0
     @Volatile var lastError: String = ""
 
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
@@ -45,6 +47,7 @@ object MirrorState {
         host = ""
         port = 0
         clientConnected = false
+        reconnectDeadlineElapsed = 0
         lastError = error
         publish()
     }

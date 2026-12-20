@@ -13,7 +13,7 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             Theme.background.ignoresSafeArea()
-            if session.phase == .connected {
+            if session.phase == .connected || session.phase == .recovering {
                 MirrorView(session: session)
             } else {
                 ConnectView(session: session, code: $code, manualHost: $manualHost, onConnect: connect)

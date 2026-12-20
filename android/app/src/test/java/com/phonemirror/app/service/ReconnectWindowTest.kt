@@ -1,0 +1,149 @@
+package com.phonemirror.app.service
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * 验证手机手动授权和限时重连。无构造参数，每个测试独立创建会话。
+ * 通过推进模拟的单调时钟检查毫秒边界，不依赖系统时间或真实设备。
+ */
+class ReconnectWindowTest {
+    private var now = 4_000L
+    private val minute = 60_000L
+    private val window = ReconnectWindow { now }
+
+    /** 验证默认关闭时，首次连接后只要断开就必须重新授权。无参数、无返回值。 */
+    @Test fun intentionalDisconnectWithDefaultSettingsEndsAuthorization() {
+        assertTrue(window.connect())
+        window.waitForReconnect("电脑已断开", intentional = true)
+        assertFalse(window.connected)
+        assertFalse(window.connect())
+        assertEquals("电脑已断开", window.endReason)
+    }
+
+    /** 验证首次等待不限时，最后一毫秒重连成功后可以持续投屏；下次断开重新计时。无参数、无返回值。 */
+    @Test fun timeLimitAppliesOnlyWhileWaitingAfterAnInterruption() {
+        window.configure(1)
+        now += 2 * minute
+        assertEquals(0L, window.deadline)
+        assertTrue(window.connect())
+        window.waitForReconnect("电脑已断开", intentional = true)
+        now += minute - 1
+        assertTrue(window.connect())
+        assertEquals(0L, window.deadline)
+        now += 2 * minute
+        assertTrue(window.available())
+        assertTrue(window.connected)
+        window.waitForReconnect("电脑再次断开", intentional = true)
+        assertEquals(now + minute, window.deadline)
+    }
+
+    /** 验证主动离开和重复的断线通知共用截止时间，到期的第一毫秒就拒绝连接，改设置也不会恢复。无参数、无返回值。 */
+    @Test fun repeatedInterruptionKeepsDeadlineAndHandshakeRejectsAtExpiry() {
+        window.configure(1)
+        assertTrue(window.connect())
+        window.waitForReconnect("电脑已主动离开", intentional = true)
+        val cutoff = now + minute
+        now += minute / 2
+        window.waitForReconnect("电脑已断开", intentional = true)
+        assertEquals(cutoff, window.deadline)
+        now = cutoff
+        assertFalse(window.connect())
+        window.configure(10)
+        assertFalse(window.available())
+        assertFalse(window.connected)
+    }
+
+    /** 验证等待中延长或缩短时长都从原断线时刻计算，缩到已过期的时长即结束。无参数、无返回值。 */
+    @Test fun durationChangesUseTheOriginalInterruptionTime() {
+        window.configure(5)
+        assertTrue(window.connect())
+        val interruptedAt = now
+        window.waitForReconnect("电脑已断开", intentional = true)
+        now += 2 * minute
+        window.configure(10)
+        assertEquals(interruptedAt + 10 * minute, window.deadline)
+        window.configure(1)
+        assertFalse(window.connect())
+    }
+
+    /** 验证等待时关闭设置立即撤销授权，再打开也需手动开始。无参数、无返回值。 */
+    @Test fun disablingReconnectWhileWaitingEndsAuthorization() {
+        window.configure(10)
+        assertTrue(window.connect())
+        window.waitForReconnect("电脑已主动离开", intentional = true)
+        window.configure(0)
+        window.configure(10)
+        assertFalse(window.connect())
+    }
+
+    /** 验证手机手动停止立即生效，随后到来的旧连接断线回调不能重新开启窗口。无参数、无返回值。 */
+    @Test fun manualStopRevokesAccessDespiteLateDisconnect() {
+        window.configure(10)
+        assertTrue(window.connect())
+        window.stop("手机已停止")
+        window.waitForReconnect("电脑已断开", intentional = true)
+        assertEquals("手机已停止", window.endReason)
+        assertEquals(0L, window.deadline)
+        assertFalse(window.connected)
+        assertFalse(window.connect())
+    }
+
+    /** 意外断线不计时。设置关闭或随后改变都不接受其他电脑，几天后原票据仍可恢复。 */
+    @Test fun networkLossReservesRecoveryForOriginalPeerUntilPhoneStops() {
+        assertTrue(window.connect())
+        val info = requireNotNull(window.sessionInfo()).split('\n')
+        val ticket = info.first()
+        assertEquals("0", info.last())
+        window.waitForReconnect("网络中断", intentional = false)
+        assertTrue(window.recovering)
+        now += 7 * 24 * 60 * minute
+        window.configure(1)
+        assertEquals(0L, window.deadline)
+        assertFalse(window.propose())
+        assertFalse(window.connect())
+        assertFalse(window.connect("wrong"))
+        assertTrue(window.connect(ticket))
+        assertFalse(window.recovering)
+        assertEquals(ticket, window.sessionInfo()?.substringBefore('\n'))
+        window.waitForReconnect("第二次中断", intentional = false)
+        window.stop("手机已停止")
+        assertFalse(window.connect(ticket))
+    }
+
+    /** 首个 ACK 前丢线不消耗授权，不清除主动离开的截止；已收到候选票据的电脑也可以接着确认。 */
+    @Test fun unacknowledgedHandshakePreservesAuthorizationAndOriginalDeadline() {
+        window.configure(5)
+        assertTrue(window.connect())
+        window.waitForReconnect("主动离开", intentional = true)
+        val cutoff = window.deadline
+        assertTrue(window.propose())
+        val old = requireNotNull(window.sessionInfo()).substringBefore('\n')
+        assertFalse(window.connected)
+        assertEquals(cutoff, window.deadline)
+        assertTrue(window.propose())
+        val next = requireNotNull(window.sessionInfo()).substringBefore('\n')
+        assertFalse(window.connect(old))
+        assertTrue(window.connect(next))
+        window.waitForReconnect("主动离开", intentional = true)
+        assertTrue(window.propose())
+        val expired = requireNotNull(window.sessionInfo()).substringBefore('\n')
+        now = window.deadline
+        assertFalse(window.connect(expired))
+        assertFalse(window.propose())
+    }
+
+    /** 主动离开销毁旧票据。时限内可以普通配对，重新配对会产生独立的新票据。 */
+    @Test fun intentionalLeaveRequiresFreshPairingAndIssuesANewTicket() {
+        window.configure(10)
+        assertTrue(window.connect())
+        val old = requireNotNull(window.sessionInfo()).substringBefore('\n')
+        window.waitForReconnect("主动离开", intentional = true)
+        assertFalse(window.recovering)
+        assertFalse(window.connect(old))
+        assertTrue(window.connect())
+        assertFalse(old == window.sessionInfo()?.substringBefore('\n'))
+    }
+}

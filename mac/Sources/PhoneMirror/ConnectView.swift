@@ -115,7 +115,7 @@ struct ConnectView: View {
                 .foregroundStyle(Theme.text)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("还没连上时会继续找手机。\n一旦连上后再断开、锁屏或中断，手机上的投屏会马上停掉。请在手机上重新开始投屏，再点连接。\n一直连不上就点取消，手动填手机页面上的 IP。")
+            Text("手机和 Mac 需要连同一个 Wi-Fi。可以取消后手动填手机页面上的 IP。")
                 .font(.callout)
                 .foregroundStyle(Theme.subtext)
                 .multilineTextAlignment(.center)
