@@ -49,6 +49,8 @@ enum Protocol {
     static let audioSupport: UInt8 = 26
     static let audioFlag: UInt8 = 0x02
     static let playbackOnlyFlag: UInt8 = 0x04
+    /** 手机检测到系统通知提示音。必须是空包，不传通知内容和原提示音。 */
+    static let notificationSound: UInt8 = 27
 
     /** 从控制状态 payload 判断能否连续操作，返回布尔值。旧手机只有一个字节，沿用单次滑动。 */
     static func supportsLiveTouch(_ payload: Data) -> Bool {

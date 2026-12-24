@@ -388,6 +388,12 @@ final class MirrorSession: ObservableObject {
                 }, onError: { [weak self, weak link] in
                     guard let self, let link, self.stateLock.withLock({ self.link === link }) else { return }
                     self.showNotice("无法播放手机声音，请检查 Mac 的声音输出设备", generation: generation)
+                }, onNotification: { [weak self, weak link] in
+                    guard let self, let link, link.isOpen, self.phase == .connected,
+                          self.mirrorVisible, !self.audioMuted, self.displayMessage == nil,
+                          self.stateLock.withLock({ self.link === link && self.linkAuthenticated }) else { return }
+                    // 与视频声音共用投屏页的播放条件，其他窗口挡住画面时仍能听见提醒。
+                    NSSound.beep()
                 })
                 defer {
                     audio.close()
@@ -502,6 +508,8 @@ final class MirrorSession: ObservableObject {
         switch type {
         case Protocol.audio:
             audio.receive(payload)
+        case Protocol.notificationSound:
+            audio.receiveNotification(payload)
         case Protocol.frame:
             decoder.submit(payload)
         case Protocol.screen:

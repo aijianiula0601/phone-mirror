@@ -6,14 +6,14 @@ import java.util.concurrent.atomic.AtomicInteger
 internal data class AudioSession(val id: String, val epoch: Long?)
 
 /**
- * 仅发送应用播放声。now 提供单调毫秒，queue 复用连接的串行写线程，
+ * 发送应用播放声和空的通知提醒。now 提供单调毫秒，queue 复用连接的串行写线程，
  * allowed 在真正写入前复核共享状态，send 只写最初绑定的电脑。每包 20 毫秒，不让拥塞变成持续的声音延迟。
  */
 internal class AudioOutput(
     private val now: () -> Long,
     private val queue: (() -> Unit) -> Unit,
     private val allowed: () -> Boolean,
-    private val send: (ByteArray) -> Unit,
+    private val send: (Int, ByteArray) -> Unit,
 ) {
     private val pending = AtomicInteger()
     @Volatile private var closed = false
@@ -25,7 +25,16 @@ internal class AudioOutput(
         pending.incrementAndGet()
         queue {
             pending.decrementAndGet()
-            if (!closed && now() < deadline && allowed()) send(packet)
+            if (!closed && now() < deadline && allowed()) send(Protocol.TYPE_AUDIO, packet)
+        }
+    }
+
+    /** 通知 Mac 发一次本地提示。无参数、无返回值，不传消息或应用信息，过期和已撤销的事件直接丢弃。 */
+    fun notifySound() {
+        if (closed) return
+        val deadline = now() + 400L
+        queue {
+            if (!closed && now() < deadline && allowed()) send(Protocol.TYPE_NOTIFICATION_SOUND, byteArrayOf())
         }
     }
 
@@ -33,6 +42,6 @@ internal class AudioOutput(
     fun close() {
         if (closed) return
         closed = true
-        queue { send(byteArrayOf(Protocol.AUDIO_PLAYBACK.toByte())) }
+        queue { send(Protocol.TYPE_AUDIO, byteArrayOf(Protocol.AUDIO_PLAYBACK.toByte())) }
     }
 }

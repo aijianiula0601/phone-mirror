@@ -66,6 +66,8 @@ final class PhoneAudio {
         var muted = true
         var receiving = false
         var playback = AudioChannel()
+        var playbackGeneration = 0
+        var lastNotification: ContinuousClock.Instant?
         var audible: Bool { receiving && !muted }
     }
 
@@ -74,19 +76,25 @@ final class PhoneAudio {
     private let output: PhoneAudioOutput
     private let onReceiving: (Bool) -> Void
     private let onError: () -> Void
+    private let onNotification: @MainActor () -> Void
+    private let now: () -> ContinuousClock.Instant
+    private static let notificationInterval = Duration.milliseconds(500)
     private let log = Logger(subsystem: "app.phonemirror.mac", category: "audio")
 
     /**
      创建默认静音的收音端。queue 串行管理 output，onReceiving 只在开始或停止收音时触发，onError 通知输出异常。
-     回调由调用方切回主线程，构造本身不打开设备。
+     onNotification 在主线程执行一次本机提醒，now 提供单调时间，测试时可替换。构造本身不打开设备。
      */
     init(queue: DispatchQueue = DispatchQueue(label: "app.phonemirror.mac.audio", qos: .userInitiated),
          output: PhoneAudioOutput = SpeakerOutput(), onReceiving: @escaping (Bool) -> Void,
-         onError: @escaping () -> Void) {
+         onError: @escaping () -> Void, onNotification: @escaping @MainActor () -> Void,
+         now: @escaping () -> ContinuousClock.Instant = { .now }) {
         self.queue = queue
         self.output = output
         self.onReceiving = onReceiving
         self.onError = onError
+        self.onNotification = onNotification
+        self.now = now
         output.onRouteChange = { [weak self] in
             // 系统可能正在重配耳机或扬声器，跳出通知线程后重新核对当前播放权限。
             queue.async { [weak self] in self?.refreshOutput() }
@@ -137,6 +145,27 @@ final class PhoneAudio {
     }
 
     /**
+     处理手机通知事件，无返回值。payload 必须为空，且当前已协商、正在接收播放声、允许本地播放。
+     同一时间段内的多条通知只提醒一次。主线程排队过久或播放中途停止过，都丢弃旧提醒。
+     */
+    func receiveNotification(_ payload: Data) {
+        guard payload.isEmpty else { return }
+        let received = now()
+        let generation = lock.withLock { state -> Int? in
+            guard state.audible else { return nil }
+            if let last = state.lastNotification, received - last < Self.notificationInterval { return nil }
+            state.lastNotification = received
+            return state.playbackGeneration
+        }
+        guard let generation else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.now() - received < Self.notificationInterval,
+                  self.lock.withLock({ $0.audible && $0.playbackGeneration == generation }) else { return }
+            self.onNotification()
+        }
+    }
+
+    /**
      通过参数 edit 原子更新权限、接收状态和音频缓冲，无返回值。
      只在状态变化时安排设备操作，避免每秒上百个收包事件挤占界面和音频线程。
      */
@@ -153,6 +182,8 @@ final class PhoneAudio {
                 queue.async { self.onReceiving(receiving) }
             }
             if wasAudible != state.audible {
+                // 暂停后即便立刻恢复，上一段播放的待处理提醒也不能重新生效。
+                state.playbackGeneration += 1
                 queue.async { self.refreshOutput() }
             }
         }

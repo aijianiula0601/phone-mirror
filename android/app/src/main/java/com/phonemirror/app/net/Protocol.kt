@@ -40,6 +40,8 @@ object Protocol {
     const val TYPE_POINTER = 24
     const val TYPE_AUDIO = 25
     const val TYPE_AUDIO_SUPPORT = 26
+    /** 空载荷。手机正在播放通知音，电脑按本地静音设置决定是否发出一次系统提醒。 */
+    const val TYPE_NOTIFICATION_SOUND = 27
     /** CONTROL 第二字节的最低位，表示支持连续拖动和按距离滚动。 */
     const val CONTROL_POINTER = 1
     const val CONTROL_AUDIO = 2

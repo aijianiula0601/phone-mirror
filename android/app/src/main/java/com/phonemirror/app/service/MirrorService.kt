@@ -135,13 +135,13 @@ class MirrorService : Service() {
             shutdown()
             return START_NOT_STICKY
         }
-        if (intent?.action == ACTION_RESTORE_FRAMES || intent?.action == ACTION_AUDIO) {
+        if (intent?.action == ACTION_RESTORE_FRAMES) {
             // 系统授权页可能晚于用户停止操作返回，不能凭旧结果重新启动投屏。
             if (!MirrorState.running || closed.get()) {
                 stopSelf(startId)
                 return START_NOT_STICKY
             }
-            if (intent.action == ACTION_AUDIO) changeAudio(intent) else restoreFrames(intent)
+            restoreFrames(intent)
             return if (MirrorState.running) START_STICKY else START_NOT_STICKY
         }
         if (MirrorState.running && !closed.get()) {
@@ -264,9 +264,7 @@ class MirrorService : Service() {
                 onAudioChanged = {
                     // 网络线程可能持有当前连接的锁，录音与前台通知统一交给主线程。
                     mainHandler.post {
-                        if (window === session && !closed.get()) {
-                            server?.let { sound.sync(it, (capturer as? FrameCapturer)?.projection) }
-                        }
+                        if (window === session) syncAudio()
                     }
                 },
                 onSessionEnded = { intentional ->
@@ -284,6 +282,7 @@ class MirrorService : Service() {
             MirrorAccessibilityService.onWindowChanged = ::refreshDisplay
             registerScreenOff()
             server = controlServer
+            AudioSettings.onChanged = ::syncAudio
             BankGuard.onChanged = { controlServer.refreshPrivacy() }
             val port = controlServer.start()
             MirrorState.port = port
@@ -336,6 +335,7 @@ class MirrorService : Service() {
         val previous = capturer
         capturer = null
         server?.refreshPrivacy()
+        syncAudio()
         previous?.stop()
         capturer = next
         val recovering = next is ScreenshotCapturer
@@ -344,6 +344,7 @@ class MirrorService : Service() {
         MirrorState.recoveryId = if (recovering) UUID.randomUUID().toString() else null
         MirrorState.lastError = ""
         server?.refreshPrivacy()
+        syncAudio()
         MirrorState.publish()
         AppLog.info(if (recovering) "------------- 辅助功能接续原投屏 -------------" else "------------- 开始连续采集 -------------")
     }
@@ -393,13 +394,10 @@ class MirrorService : Service() {
         }
     }
 
-    /** 仅处理手机首页发来的 intent。无返回值，旧弹窗、已锁屏和后台请求均不允许开启应用声音。 */
-    private fun changeAudio(intent: Intent) {
-        val current = server ?: return
-        val id = intent.getStringExtra(EXTRA_AUDIO_SESSION) ?: return
-        val enabled = intent.getBooleanExtra(EXTRA_AUDIO_ENABLED, false)
-        if (enabled && (!window.connected || !screenUnlocked() || !MirrorAccessibilityService.phoneSettingsVisible)) return
-        sound.change(current, (capturer as? FrameCapturer)?.projection, id, enabled)
+    /** 在主线程按手机偏好、当前连接和本轮录屏重新核验声音。无参数和返回值，离线或截图接续时不能采集。 */
+    private fun syncAudio() {
+        if (closed.get()) return
+        server?.let { sound.sync(it, (capturer as? FrameCapturer)?.projection) }
     }
 
     /** 在主线程更新显示及握手使用的局域网地址。无参数、无返回值，局域网暂时消失时保留前台服务。 */
@@ -579,6 +577,7 @@ class MirrorService : Service() {
             watchingNetwork = false
         }
         window.stop(error)
+        AudioSettings.onChanged = null
         sound.close()
         stopSettingsListener?.invoke()
         stopSettingsListener = null
@@ -659,7 +658,7 @@ class MirrorService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val text = when {
-            connected && MirrorState.audioEnabled -> "已开启应用声音共享，点此返回手镜关闭"
+            connected && MirrorState.audioStreaming -> "正在共享声音，点此返回手镜关闭"
             window.deadline > 0 -> "限时等待电脑重连，点「停止」可立即结束"
             recovering -> "已通过辅助功能接续投屏，打开手镜可恢复高帧率"
             connected -> "电脑已连上。屏幕很暗的话，是在 Mac 上把亮度调低了"
@@ -763,9 +762,6 @@ class MirrorService : Service() {
         internal const val ACTION_RESTORE = "com.phonemirror.app.RESTORE"
         internal const val ACTION_RESTORE_FRAMES = "com.phonemirror.app.RESTORE_FRAMES"
         internal const val EXTRA_RECOVERY_ID = "recoveryId"
-        internal const val ACTION_AUDIO = "com.phonemirror.app.AUDIO"
-        internal const val EXTRA_AUDIO_SESSION = "audioSession"
-        internal const val EXTRA_AUDIO_ENABLED = "audioEnabled"
         const val EXTRA_PACKAGES = "packages"
         const val EXTRA_SHARE_ALL = "shareAll"
         const val EXTRA_PROJECTION = "projection"

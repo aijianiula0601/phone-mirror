@@ -142,7 +142,7 @@ class ControlServer(
         if (session.epoch == null || audioSession() != session) return null
         return AudioOutput(SystemClock::elapsedRealtime, ::queue,
             allowed = { active === peer && audioSession() == session },
-            send = { bytes -> writeMessage(Protocol.TYPE_AUDIO, bytes, peer) },
+            send = { type, bytes -> writeMessage(type, bytes, peer) },
         )
     }
 

@@ -38,9 +38,93 @@ final class PhoneAudioTests: XCTestCase {
     private let playback = Data([1]) + Data(count: 960)
     private let microphone = Data([2]) + Data(count: 960)
     private var changes: [Bool] = []
+    private var notifications = 0
+    private var time = ContinuousClock.now
     private lazy var audio = PhoneAudio(queue: queue, output: output, onReceiving: { [weak self] in
         self?.changes.append($0)
-    }, onError: { XCTFail("内存播放不应出错") })
+    }, onError: { XCTFail("内存播放不应出错") }, onNotification: { [weak self] in
+        XCTAssertTrue(Thread.isMainThread)
+        self?.notifications += 1
+    }, now: { [weak self] in self?.time ?? .now })
+
+    /** 等候此前排队的提醒回调执行完，无参数和返回值。测试使用内存计数，始终不播放系统声音。 */
+    private func drainNotifications() {
+        let done = expectation(description: "提醒已处理")
+        DispatchQueue.main.async { done.fulfill() }
+        wait(for: [done], timeout: 2)
+        queue.sync {}
+    }
+
+    /** 无参数和返回值。通知空包仅在已协商并收到播放声后生效，密集通知合并，损坏的包不占防抖时间。 */
+    @MainActor
+    func testNotificationRequiresPlaybackAndDebouncesBursts() {
+        XCTAssertEqual(Protocol.encode(type: Protocol.notificationSound), Data([0, 0, 0, 1, 27]))
+        audio.setLive(true)
+        audio.setMuted(false)
+        audio.receive(playback)
+        audio.receiveNotification(Data())
+        XCTAssertEqual(audio.negotiate(Data([1, 7])), .confirm)
+        audio.receive(microphone)
+        audio.receiveNotification(Data())
+        audio.receive(playback)
+        audio.receiveNotification(Data([1]))
+        audio.setMuted(true)
+        audio.receiveNotification(Data())
+        audio.setMuted(false)
+        drainNotifications()
+        XCTAssertEqual(notifications, 0)
+        for _ in 0..<10 { audio.receiveNotification(Data()) }
+        drainNotifications()
+        XCTAssertEqual(notifications, 1)
+        time += .milliseconds(499)
+        audio.receiveNotification(Data())
+        drainNotifications()
+        XCTAssertEqual(notifications, 1)
+        time += .milliseconds(1)
+        audio.receiveNotification(Data())
+        drainNotifications()
+        XCTAssertEqual(notifications, 2)
+    }
+
+    /** 无参数和返回值。静音、隐藏、暂停、停止共享、撤销能力和断线必须作废已排队及停播期间的提醒。 */
+    @MainActor
+    func testNotificationDoesNotReplayAfterInterruption() {
+        let audio = self.audio
+        XCTAssertEqual(audio.negotiate(Data([1, 7])), .confirm)
+        audio.setLive(true)
+        audio.setMuted(false)
+        audio.receive(playback)
+        let interruptions: [() -> Void] = [
+            { audio.setMuted(true) },
+            { audio.setLive(false) },
+            { audio.receive(Data([1])) },
+            { XCTAssertEqual(audio.negotiate(Data([1, 3])), .updateRequired) }
+        ]
+        for interrupt in interruptions {
+            time += .seconds(1)
+            audio.receiveNotification(Data())
+            interrupt()
+            // 主线程处理提醒前就恢复播放，检查收包时的旧提醒已作废。
+            _ = audio.negotiate(Data([1, 7]))
+            audio.setMuted(false)
+            audio.setLive(true)
+            audio.receive(playback)
+            drainNotifications()
+            XCTAssertEqual(notifications, 0)
+        }
+
+        // 即使一直允许共享，积压和断开后才到达主线程的提醒也不能出声。
+        time += .seconds(1)
+        audio.receiveNotification(Data())
+        time += .seconds(1)
+        drainNotifications()
+        XCTAssertEqual(notifications, 0)
+        audio.receiveNotification(Data())
+        audio.close()
+        audio.receiveNotification(Data())
+        drainNotifications()
+        XCTAssertEqual(notifications, 0)
+    }
 
     /** 无音频能力时忽略，有音频但未承诺仅共享播放声时提示升级。无参数和返回值，旧手机绝不回确认包。 */
     func testRejectsOldAudioProtocol() {

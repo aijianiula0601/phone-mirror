@@ -71,6 +71,7 @@ internal class AudioCapture(
         val builder = AudioPlaybackCaptureConfiguration.Builder(projection)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
+            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
         if (scope.allowed == null) {
             scope.excluded.forEach { builder.excludeUid(it) }
         } else {

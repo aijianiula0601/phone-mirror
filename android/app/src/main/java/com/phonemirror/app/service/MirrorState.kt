@@ -16,9 +16,9 @@ object MirrorState {
     @Volatile var host: String = ""
     @Volatile var port: Int = 0
     @Volatile var clientConnected: Boolean = false
-    /** 仅本次支持声音的连接可用。授权结果与连接绑定，断开时撤销，不保存到本机。 */
+    /** 这里仅记录当前接收端和传输状态。手机开关由 AudioSettings 保存，断开或换电脑只清运行状态。 */
     @Volatile var audioSessionId: String? = null
-    @Volatile var audioEnabled = false
+    @Volatile var audioStreaming = false
     @Volatile var audioError = ""
     /** 等待重连的截止时刻，以经过开机的毫秒数计；0 表示没有等待窗口。 */
     @Volatile var reconnectDeadlineElapsed: Long = 0
@@ -55,7 +55,7 @@ object MirrorState {
         port = 0
         clientConnected = false
         audioSessionId = null
-        audioEnabled = false
+        audioStreaming = false
         audioError = ""
         reconnectDeadlineElapsed = 0
         lastError = error

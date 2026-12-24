@@ -13,7 +13,30 @@ class AudioOutputTest {
     private val writes = ArrayDeque<() -> Unit>()
     private val sent = mutableListOf<ByteArray>()
     private val packet = ByteArray(961).apply { this[0] = Protocol.AUDIO_PLAYBACK.toByte() }
-    private val output = AudioOutput({ now }, { writes.addLast(it) }, { allowed }, { sent.add(it) })
+    private val types = mutableListOf<Int>()
+    private val output = AudioOutput({ now }, { writes.addLast(it) }, { allowed }) { type, bytes ->
+        types.add(type)
+        sent.add(bytes)
+    }
+
+    /** 无参数和返回值。提醒包只能为空，发送前发现暂停、断线或超过期限，不能补响。 */
+    @Test fun notificationIsEmptyAndBoundToCurrentSession() {
+        repeat(4) { output.notifySound() }
+        writes.removeFirst().invoke()
+        assertEquals(listOf(27), types)
+        assertTrue(sent.single().isEmpty())
+        allowed = false
+        writes.removeFirst().invoke()
+        allowed = true
+        now = 400
+        writes.removeFirst().invoke()
+        output.close()
+        writes.removeFirst().invoke()
+        output.notifySound()
+        writes.removeFirst().invoke()
+        assertEquals(listOf(27, Protocol.TYPE_AUDIO), types)
+        assertTrue(writes.isEmpty())
+    }
 
     /** 无参数、无返回值。等待 79 毫秒仍可发，达到 80 毫秒就丢弃，发送前再查一次权限。 */
     @Test fun checksDeadlineAndPermissionAtWriteTime() {
