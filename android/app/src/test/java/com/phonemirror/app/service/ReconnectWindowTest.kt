@@ -14,6 +14,55 @@ class ReconnectWindowTest {
     private val minute = 60_000L
     private val window = ReconnectWindow { now }
 
+    /** 锁屏时按当前配置重新计时。无参数、无返回值，检查重复广播和旧网络回调不会延长时限。 */
+    @Test fun lockRevokesTicketAndStartsOnlyOneDeadline() {
+        window.configure(1)
+        assertTrue(window.connect())
+        val old = requireNotNull(window.sessionInfo()).substringBefore('\n')
+        now += 2 * minute
+        assertTrue(window.onScreenLocked())
+        val cutoff = now + minute
+        assertFalse(window.connected)
+        assertFalse(window.connect(old))
+        now += minute / 2
+        window.waitForReconnect("连接已断开", intentional = false)
+        assertFalse(window.onScreenLocked())
+        assertEquals(cutoff, window.deadline)
+        assertTrue(window.connect())
+        assertEquals(0L, window.deadline)
+        assertTrue(window.onScreenLocked())
+        assertEquals(now + minute, window.deadline)
+        now += minute
+        assertFalse(window.propose())
+    }
+
+    /** 锁屏终止原电脑的自动恢复。无参数、无返回值，关闭重连时不允许用任何票据再连。 */
+    @Test fun lockDuringNetworkRecoveryRespectsDisabledReconnect() {
+        assertTrue(window.connect())
+        val old = requireNotNull(window.sessionInfo()).substringBefore('\n')
+        window.waitForReconnect("网络中断", intentional = false)
+        assertTrue(window.onScreenLocked())
+        assertFalse(window.recovering)
+        assertFalse(window.connect(old))
+        assertFalse(window.available())
+    }
+
+    /** 永久待机锁屏后仍允许重新配对。无参数、无返回值，旧票据与中途握手都必须撤销。 */
+    @Test fun lockDuringPermanentRecoveryDropsPendingAndOriginalTickets() {
+        window.configure(ReconnectSettings.PERMANENT)
+        assertTrue(window.connect())
+        val old = requireNotNull(window.sessionInfo()).substringBefore('\n')
+        window.waitForReconnect("网络中断", intentional = false)
+        assertTrue(window.propose())
+        val pending = requireNotNull(window.sessionInfo()).substringBefore('\n')
+        assertTrue(window.onScreenLocked())
+        assertFalse(window.connect(old))
+        assertFalse(window.connect(pending))
+        assertEquals(0L, window.deadline)
+        assertTrue(window.allowsLockedConnection())
+        assertTrue(window.connect())
+    }
+
     /** 验证默认关闭时，首次连接后只要断开就必须重新授权。无参数、无返回值。 */
     @Test fun intentionalDisconnectWithDefaultSettingsEndsAuthorization() {
         assertTrue(window.connect())

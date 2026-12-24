@@ -20,7 +20,8 @@ struct MirrorView: View {
                 banner("现在只能看，不能点。请在手机上的「手镜」打开「允许电脑操作」。")
             }
             ScreenCanvas(
-                image: session.frame,
+                frames: session.frames,
+                onTouch: session.supportsLiveTouch ? session.sendTouch : nil,
                 onTap: { x, y in session.tap(x: x, y: y) },
                 onSwipe: { x1, y1, x2, y2, duration in
                     session.swipe(x1: x1, y1: y1, x2: x2, y2: y2, durationMs: duration)
@@ -32,13 +33,15 @@ struct MirrorView: View {
                 onFiles: { session.sendFiles($0) }
             )
             .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
-            .allowsHitTesting(session.phase == .connected && session.displayMessage == nil)
+            .allowsHitTesting(session.phase == .connected && session.canControl && session.displayMessage == nil)
             .overlay(alignment: .top) { noticeBubble }
             bottomBar
                 .disabled(session.phase != .connected || session.displayMessage != nil)
         }
         .padding(.horizontal, 14)
         .padding(.bottom, 14)
+        .onAppear { session.setMirrorVisible(true) }
+        .onDisappear { session.setMirrorVisible(false) }
         .animation(.easeOut(duration: 0.2), value: session.notice)
         .animation(.easeOut(duration: 0.2), value: session.canControl)
     }
@@ -52,12 +55,15 @@ struct MirrorView: View {
             Text(session.phase == .recovering ? "恢复中" : "已连上")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Theme.text)
-            Text("直接用键盘打字，文件拖进画面就能发")
-                .font(.caption)
-                .foregroundStyle(Theme.subtext)
-                .lineLimit(1)
-                // 窗口窄的时候先省掉这句说明，右边的按钮要完整显示
-                .layoutPriority(-1)
+            if session.receivingAudio {
+                audioButton
+            } else {
+                Text("直接用键盘打字，文件拖进画面就能发")
+                    .font(.caption)
+                    .foregroundStyle(Theme.subtext)
+                    .lineLimit(1)
+                    .layoutPriority(-1)
+            }
             Spacer()
             Button {
                 showBrightness.toggle()
@@ -75,10 +81,25 @@ struct MirrorView: View {
             }
             .buttonStyle(PillButtonStyle())
             .disabled(session.phase != .connected || session.displayMessage != nil)
-            .help("锁定手机，解锁后恢复正常投屏")
+            .help("锁定手机并断开，按手机设置的重连时限等待再连")
             Button("断开", action: session.disconnect)
                 .buttonStyle(PillButtonStyle())
         }
+    }
+
+    /** 仅在接收手机播放声时显示本地静音按钮，不改变手机的共享开关。 */
+    private var audioButton: some View {
+        let action = session.audioMuted ? "恢复播放" : "本地静音"
+        return Button(action: session.toggleAudioMute) {
+            Image(systemName: session.audioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(session.audioMuted ? Theme.subtext : Theme.accent)
+                .padding(6)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(action)，正在接收手机播放声")
+        .help("正在接收手机播放声，点按\(action)。停止共享请在手机上关闭「共享声音」。")
     }
 
     /** 用横幅持续显示参数 message 中的手机状态，状态解除时由上层收起。返回一行可换行的提醒。 */

@@ -13,8 +13,8 @@ android {
         applicationId = "com.phonemirror.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.2.2"
+        versionCode = 9
+        versionName = "1.2.8"
     }
 
     buildTypes {

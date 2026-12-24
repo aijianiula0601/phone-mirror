@@ -7,5 +7,5 @@
     android:canRetrieveWindowContent="true"
     android:canTakeScreenshot="true"
     android:description="@string/accessibility_desc"
-    android:notificationTimeout="100"
+    android:notificationTimeout="0"
     android:settingsActivity="com.phonemirror.app.ui.MainActivity" />

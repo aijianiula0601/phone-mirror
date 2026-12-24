@@ -11,9 +11,15 @@ import java.util.concurrent.CopyOnWriteArrayList
  */
 object MirrorState {
     @Volatile var running: Boolean = false
+    /** 辅助功能接续期间的唯一标识。旧授权弹窗不能改动后来的投屏，未接续时为空。 */
+    @Volatile var recoveryId: String? = null
     @Volatile var host: String = ""
     @Volatile var port: Int = 0
     @Volatile var clientConnected: Boolean = false
+    /** 仅本次支持声音的连接可用。授权结果与连接绑定，断开时撤销，不保存到本机。 */
+    @Volatile var audioSessionId: String? = null
+    @Volatile var audioEnabled = false
+    @Volatile var audioError = ""
     /** 等待重连的截止时刻，以经过开机的毫秒数计；0 表示没有等待窗口。 */
     @Volatile var reconnectDeadlineElapsed: Long = 0
     @Volatile var lastError: String = ""
@@ -44,9 +50,13 @@ object MirrorState {
      */
     fun reset(error: String = "") {
         running = false
+        recoveryId = null
         host = ""
         port = 0
         clientConnected = false
+        audioSessionId = null
+        audioEnabled = false
+        audioError = ""
         reconnectDeadlineElapsed = 0
         lastError = error
         publish()

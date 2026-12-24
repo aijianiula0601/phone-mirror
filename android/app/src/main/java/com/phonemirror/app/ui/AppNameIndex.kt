@@ -1,6 +1,7 @@
 package com.phonemirror.app.ui
 
 import android.icu.text.Transliterator
+import android.os.Build
 import java.util.Locale
 
 /**
@@ -9,7 +10,11 @@ import java.util.Locale
  * 注意：转不出来的符号、数字归到 #。
  */
 object AppNameIndex {
-    private val latin = Transliterator.getInstance("Any-Latin; Latin-ASCII")
+    private val latin = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        Transliterator.getInstance("Any-Latin; Latin-ASCII")
+    } else {
+        null
+    }
 
     /**
      * 应用名字的首字母。
@@ -23,10 +28,11 @@ object AppNameIndex {
 
     /**
      * 用来排序的拼音或英文。
-     * 参数 label 是应用名字。返回值是小写、去掉声调后的字。
+     * 参数 label 是应用名字。返回小写拼音，Android 10 以下缺少转换接口时按原名搜索。
      */
     fun sortKey(label: String): String {
-        return latin.transliterate(label).lowercase(Locale.US)
+        val key = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) latin?.transliterate(label) else null
+        return (key ?: label).lowercase(Locale.US)
     }
 
     /**

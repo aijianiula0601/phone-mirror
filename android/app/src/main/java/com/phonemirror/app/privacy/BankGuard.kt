@@ -5,10 +5,16 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import com.phonemirror.app.control.MirrorAccessibilityService
 import com.phonemirror.app.util.AppLog
 import java.io.ByteArrayOutputStream
 import java.util.Locale
+
+/** 系统录音的过滤条件。allowed 为空引用时按 excluded 排除受保护应用，两种规则不能同时使用。 */
+internal data class AudioScope(val allowed: Set<Int>?, val excluded: Set<Int>)
 
 /**
  * 投屏时挡住不该给电脑看的应用。
@@ -18,11 +24,15 @@ import java.util.Locale
 object BankGuard {
     private val lock = Any()
     private var bankPackages = emptySet<String>()
+    private var appUids = emptyMap<String, Int>()
     private var sharedPackages = emptySet<String>()
     /** true 表示这次共享整个屏幕，只挡银行应用。 */
     private var shareAll = false
     private var lastRealPackage = ""
-    @Volatile private var hiding = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var hiding = false
+    private var resumeDelayMs = 550L
+    private var pendingResume: Runnable? = null
     @Volatile private var hideBank = false
     @Volatile private var blackJpeg: ByteArray? = null
 
@@ -36,6 +46,7 @@ object BankGuard {
      */
     fun prepare(context: Context) {
         val found = linkedSetOf<String>()
+        val uids = mutableMapOf<String, Int>()
         found.addAll(KNOWN_PACKAGES)
         try {
             val pm = context.packageManager
@@ -43,15 +54,21 @@ object BankGuard {
             val apps = pm.queryIntentActivities(launcher, PackageManager.MATCH_ALL)
             for (info in apps) {
                 val packageName = info.activityInfo?.packageName ?: continue
+                uids[packageName] = info.activityInfo.applicationInfo.uid
                 val label = info.loadLabel(pm)?.toString().orEmpty()
                 if (isBankPackage(packageName) || isBankLabel(label)) found.add(packageName)
             }
         } catch (error: Exception) {
+            uids.clear()
             AppLog.error("扫描银行应用失败", error)
         }
+        // 应用切换动画可能比前台包名切换更晚结束，系统调慢动画时也要延长遮挡。
+        val scale = Settings.Global.getFloat(context.contentResolver, Settings.Global.TRANSITION_ANIMATION_SCALE, 1f)
         synchronized(lock) {
             bankPackages = found
+            appUids = uids
             lastRealPackage = ""
+            resumeDelayMs = (550L * scale.coerceIn(1f, 10f)).toLong()
         }
         AppLog.info("银行相关应用已记下 ${found.size} 个")
         syncFromAccessibility()
@@ -86,6 +103,16 @@ object BankGuard {
     fun firstShared(): String? = synchronized(lock) { sharedPackages.firstOrNull() }
 
     /**
+     * 返回应用声音的 UID 范围，无参数。指定应用按白名单过滤，整屏排除银行应用。
+     * 无法枚举应用时拒绝录制应用声音。共享 UID 的应用中只要有一个未授权，就不采集该 UID。
+     */
+    internal fun audioScope(): AudioScope = synchronized(lock) {
+        if (appUids.isEmpty()) return AudioScope(emptySet(), emptySet())
+        val excluded = appUids.filterKeys { it in bankPackages || (!shareAll && it !in sharedPackages) }.values.toSet()
+        if (shareAll) AudioScope(null, excluded) else AudioScope(appUids.values.toSet() - excluded, emptySet())
+    }
+
+    /**
      * 这个应用是不是银行相关，选应用时用来排除。
      * 参数 packageName 是包名，label 是应用名字。
      */
@@ -96,13 +123,16 @@ object BankGuard {
     /** 投屏结束时清掉状态，避免下次误挡。 */
     fun reset() {
         synchronized(lock) {
+            appUids = emptyMap()
             lastRealPackage = ""
             sharedPackages = emptySet()
             shareAll = false
+            pendingResume?.let(mainHandler::removeCallbacks)
+            pendingResume = null
+            hiding = false
+            hideBank = false
+            onChanged = null
         }
-        hideBank = false
-        setHiding(false)
-        onChanged = null
     }
 
     /**
@@ -112,6 +142,7 @@ object BankGuard {
      */
     fun blocked(): Boolean {
         synchronized(lock) {
+            if (pendingResume != null) return true
             val current = lastRealPackage
             if (current.isEmpty()) return hiding || !shareAll
             val bank = current in bankPackages || isBankPackage(current)
@@ -153,13 +184,25 @@ object BankGuard {
         val current = packageName?.trim().orEmpty()
         if (current.isEmpty()) return
         if (isTransient(current)) return
-        val hide = synchronized(lock) {
+        synchronized(lock) {
             lastRealPackage = current
             val bank = current in bankPackages || isBankPackage(current)
             hideBank = bank
-            bank || (!shareAll && current !in sharedPackages)
+            val hide = bank || (!shareAll && current !in sharedPackages)
+            if (hide == hiding) return
+            hiding = hide
+            pendingResume?.let(mainHandler::removeCallbacks)
+            pendingResume = null
+            if (!hide) {
+                // 仅从遮挡状态返回时等待动画，正常的点击、滑动和连续帧不走定时器。
+                if (onChanged != null) {
+                    pendingResume = ResumeCheck().also { mainHandler.postDelayed(it, resumeDelayMs) }
+                }
+                return
+            }
         }
-        setHiding(hide)
+        AppLog.info("------------- 当前应用不能共享，挡住投屏 -------------")
+        onChanged?.invoke(true)
     }
 
     /** 用辅助功能再读一次当前前台应用，防止漏掉窗口切换。 */
@@ -167,12 +210,27 @@ object BankGuard {
         onForeground(MirrorAccessibilityService.foregroundPackage())
     }
 
-    /** 挡住状态变了才通知外面。参数 hide 为 true 表示开始挡住。 */
-    private fun setHiding(hide: Boolean) {
-        if (hiding == hide) return
-        hiding = hide
-        AppLog.info(if (hide) "------------- 当前应用不能共享，挡住投屏 -------------" else "------------- 已回到共享应用，恢复投屏 -------------")
-        onChanged?.invoke(hide)
+    /** 一次从受限应用返回的检查。无构造参数，新的遮挡会取消旧检查，不能解除新一轮遮挡。 */
+    private class ResumeCheck : Runnable {
+        /** 在主线程重新核对真实前台。无参数、无返回值，读不到窗口或与事件不一致时继续遮挡。 */
+        override fun run() {
+            val current = try {
+                MirrorAccessibilityService.foregroundPackage()
+            } catch (error: RuntimeException) {
+                AppLog.error("暂时无法确认前台应用，继续遮挡", error)
+                null
+            }
+            synchronized(lock) {
+                if (pendingResume !== this) return
+                if (current.isNullOrEmpty() || current != lastRealPackage) {
+                    mainHandler.postDelayed(this, 300)
+                    return
+                }
+                pendingResume = null
+            }
+            AppLog.info("------------- 已回到共享应用，恢复投屏 -------------")
+            onChanged?.invoke(false)
+        }
     }
 
     /** 包名本身就能看出是银行、信用卡或银联。 */

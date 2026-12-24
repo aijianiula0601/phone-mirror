@@ -11,6 +11,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -31,6 +32,8 @@ class ControlServer(
     private val authorize: (resume: String?, prepare: Boolean, connectionOpen: () -> Boolean) -> String?,
     private val sessionInfo: () -> String?,
     private val displayStatus: () -> DisplayStatus,
+    private val onCaptureChanged: () -> Unit,
+    private val onAudioChanged: () -> Unit,
     private val onSessionEnded: (intentional: Boolean) -> Unit,
 ) {
     private val running = AtomicBoolean(false)
@@ -42,9 +45,10 @@ class ControlServer(
 
     /** 一条已接受的 TCP 连接。参数 socket 专属本次握手；发送队列和待发画面不能串到下一台电脑。 */
     private class Peer(val socket: Socket) {
+        @Volatile var inputToken = Any()
+        var audioId: String? = null
         val output = DataOutputStream(socket.getOutputStream())
-        val latest = AtomicReference<ByteArray?>(null)
-        val draining = AtomicBoolean(false)
+        val frames = FrameQueue()
         val pongPending = AtomicBoolean(false)
         @Volatile var lastControl: Boolean? = null
         var lastStatus: DisplayStatus? = null
@@ -102,7 +106,12 @@ class ControlServer(
      */
     fun sendScreen(width: Int, height: Int) {
         val peer = active ?: return
-        if (width > 0 && height > 0) queue { writeMessage(Protocol.TYPE_SCREEN, Protocol.screenPayload(width, height), peer) }
+        if (width <= 0 || height <= 0) return
+        synchronized(peer) {
+            invalidateInput(peer)
+            peer.frames.clear()
+            queue { writeMessage(Protocol.TYPE_SCREEN, Protocol.screenPayload(width, height), peer) }
+        }
     }
 
     /** 发布控制权限。参数 canControl 是辅助服务状态；只发给当前认证的电脑。 */
@@ -110,16 +119,48 @@ class ControlServer(
         val peer = active ?: return
         if (peer.lastControl == canControl) return
         peer.lastControl = canControl
-        queue { writeMessage(Protocol.TYPE_CONTROL, byteArrayOf(if (canControl) 1 else 0), peer) }
+        // 旧版 Mac 仅读取第一个字节，新版再检查是否可以发送连续手势。
+        val features = Protocol.CONTROL_POINTER or Protocol.CONTROL_AUDIO or Protocol.CONTROL_PLAYBACK_ONLY
+        val payload = byteArrayOf(if (canControl) 1 else 0, features.toByte())
+        queue { writeMessage(Protocol.TYPE_CONTROL, payload, peer) }
+    }
+
+    /** 无参数。返回已声明接收能力的电脑与当前画面代次，不能共享时暂时移除代次，断开时返回 null。 */
+    internal fun audioSession(): AudioSession? {
+        val peer = active ?: return null
+        synchronized(peer) {
+            val id = peer.audioId ?: return null
+            if (peer !== active || peer.socket.isClosed) return null
+            val live = peer.lastStatus == DisplayStatus.LIVE && !peer.captureFailed && displayStatus() == DisplayStatus.LIVE
+            return AudioSession(id, if (live) epoch.get() else null)
+        }
+    }
+
+    /** 为已在手机上同意的应用声音创建输出。session 必须仍是当前可共享的连接，已过期则返回 null。 */
+    internal fun audioOutput(session: AudioSession): AudioOutput? {
+        val peer = active ?: return null
+        if (session.epoch == null || audioSession() != session) return null
+        return AudioOutput(SystemClock::elapsedRealtime, ::queue,
+            allowed = { active === peer && audioSession() == session },
+            send = { bytes -> writeMessage(Protocol.TYPE_AUDIO, bytes, peer) },
+        )
     }
 
     /** 取得当前允许操作的连接标识。无参数；无权限时返回 null，主线程据此丢弃上次连接留下的手势。 */
-    fun inputSession(): Any? = active?.takeIf { !it.socket.isClosed && displayStatus() == DisplayStatus.LIVE && !it.captureFailed }
+    fun inputSession(): Any? = active?.takeIf { !it.socket.isClosed && displayStatus() == DisplayStatus.LIVE && !it.captureFailed }?.inputToken
+
+    /** 作废 peer 之前的手势并终止尚未抬起的触点。无返回值，迟到的取消不能影响新手势。 */
+    private fun invalidateInput(peer: Peer) {
+        val previous = peer.inputToken
+        peer.inputToken = Any()
+        MirrorAccessibilityService.cancelPointer(previous)
+    }
 
     /** 获取本次截图的会话编号；没有可共享的已认证会话时返回 null，避免后台空转。 */
     fun captureEpoch(): Long? {
         val peer = active ?: return null
         synchronized(peer) {
+            if (active !== peer || peer.socket.isClosed) return null
             val policy = syncPolicy(peer)
             return if (policy.mode != 1) epoch.get() else null
         }
@@ -129,12 +170,12 @@ class ControlServer(
     fun offerFrame(token: Long, jpeg: ByteArray) {
         val peer = active ?: return
         synchronized(peer) {
+            if (active !== peer) return
             val policy = syncPolicy(peer)
             if (token != epoch.get() || policy.mode == 1) return
             peer.captureFailed = false
             publishStatus(peer, policy)
-            peer.latest.set(jpeg)
-            scheduleFrame(peer)
+            peer.frames.offer(jpeg)?.let { scheduleFrame(peer, it) }
         }
     }
 
@@ -142,9 +183,12 @@ class ControlServer(
     fun captureFailed(token: Long) {
         val peer = active ?: return
         synchronized(peer) {
+            if (active !== peer) return
             val policy = syncPolicy(peer)
             if (token != epoch.get() || policy.mode == 1) return
+            if (!peer.captureFailed) invalidateInput(peer)
             peer.captureFailed = true
+            peer.frames.clear()
             publishStatus(peer, DisplayStatus.CAPTURE_FAILED)
         }
     }
@@ -152,7 +196,7 @@ class ControlServer(
     /** 显示器、锁屏或应用共享范围有变化时立即更新当前连接，心跳和连接本身继续。 */
     fun refreshPrivacy() {
         val peer = active ?: return
-        synchronized(peer) { syncPolicy(peer) }
+        synchronized(peer) { if (active === peer) syncPolicy(peer) }
     }
 
     /** 将参数 peer 的系统共享策略与最新状态对齐。调用方持有 peer 锁；变化时丢弃在途旧截图。 */
@@ -160,11 +204,13 @@ class ControlServer(
         val policy = displayStatus()
         if (peer.policy != policy) {
             epoch.incrementAndGet()
+            if (policy != DisplayStatus.LIVE) invalidateInput(peer)
             peer.policy = policy
-            peer.latest.set(null)
+            peer.frames.clear()
             peer.captureFailed = false
             // 切换共享状态后先清掉旧帧，等新帧到达才显示可共享或只读。
             publishStatus(peer, if (policy.mode == 1) policy else DisplayStatus.WAITING_FRAME)
+            onCaptureChanged()
         }
         return policy
     }
@@ -173,27 +219,23 @@ class ControlServer(
     private fun publishStatus(peer: Peer, status: DisplayStatus) {
         if (peer.lastStatus == status) return
         peer.lastStatus = status
+        if (peer.audioId != null) onAudioChanged()
         val payload = byteArrayOf(status.mode.toByte()) + status.reason.toByteArray(Charsets.UTF_8)
-        queue { writeMessage(Protocol.TYPE_DISPLAY, payload, peer) }
-        if (status.mode == 1) {
-            peer.latest.set(BankGuard.blackJpeg())
-            scheduleFrame(peer)
+        queue {
+            // 黑帧和暂停通知保持顺序，不能抢先取走恢复后仅有的一张静态画面。
+            writeMessage(Protocol.TYPE_DISPLAY, payload, peer)
+            if (status.mode == 1) writeMessage(Protocol.TYPE_FRAME, BankGuard.blackJpeg(), peer)
         }
     }
 
-    /** 安排写最新画面。参数 peer 是截屏时的连接；慢网络最多积压一张待发图片。 */
-    private fun scheduleFrame(peer: Peer) {
-        if (!peer.draining.compareAndSet(false, true)) return
+    /** 安排写最新画面。peer 是目标连接，id 是待发任务编号。无返回值，写网络时不占用连接锁。 */
+    private fun scheduleFrame(peer: Peer, id: Long) {
         queue {
-            try {
-                if (active !== peer) return@queue
-                val frame = peer.latest.getAndSet(null) ?: return@queue
-                val visible = if (displayStatus().mode != 1 && !peer.captureFailed) frame else BankGuard.blackJpeg()
-                writeMessage(Protocol.TYPE_FRAME, visible, peer)
-            } finally {
-                peer.draining.set(false)
-                if (active === peer && peer.latest.get() != null) scheduleFrame(peer)
+            val frame = synchronized(peer) {
+                if (active !== peer || syncPolicy(peer).mode == 1 || peer.captureFailed) return@queue
+                peer.frames.take(id) ?: return@queue
             }
+            writeMessage(Protocol.TYPE_FRAME, frame, peer)
         }
     }
 
@@ -207,21 +249,15 @@ class ControlServer(
         }
     }
 
-    /** 服务停止时唤醒阻塞的读写线程。无参数、无返回值。 */
-    private fun disconnectClient() {
+    /**
+     * 用 reason 通知本次连接离开，保留监听端口。无返回值，网络拥塞时只短暂等候。
+     * 固定要断开的套接字，超时后关闭它以唤醒读写线程，避免误关刚连上的电脑。
+     */
+    fun disconnectClient(reason: String) {
+        val socket = client.get() ?: return
         epoch.incrementAndGet()
-        try {
-            client.get()?.close()
-        } catch (error: Exception) {
-            AppLog.error("断开电脑失败", error)
-        }
-    }
-
-    /** 停掉监听、断开电脑、关掉发送线程。可以重复调用。 */
-    fun close(reason: String) {
         val peer = active
-        if (peer != null && !peer.socket.isClosed) {
-            // 网络拥塞时主线程只短暂等候，随后关闭 socket 唤醒所有读写线程。
+        if (peer != null && peer.socket === socket && !socket.isClosed) {
             val sent = CountDownLatch(1)
             queue {
                 try {
@@ -232,8 +268,17 @@ class ControlServer(
             }
             sent.await(150, TimeUnit.MILLISECONDS)
         }
+        try {
+            socket.close()
+        } catch (error: Exception) {
+            AppLog.error("断开电脑失败", error)
+        }
+    }
+
+    /** 停掉监听、断开电脑、关掉发送线程。参数 reason 给电脑显示，无返回值，可以重复调用。 */
+    fun close(reason: String) {
+        disconnectClient(reason)
         running.set(false)
-        disconnectClient()
         try {
             serverSocket?.close()
         } catch (error: Exception) {
@@ -280,6 +325,8 @@ class ControlServer(
         var intentional = false
         try {
             socket.tcpNoDelay = true
+            // 限制系统发送缓冲，慢链路尽早让写线程等待，后续截图才能在应用层合并。
+            socket.sendBufferSize = 64 * 1024
             socket.keepAlive = true
             socket.soTimeout = 8000
             val input = DataInputStream(socket.getInputStream())
@@ -355,9 +402,19 @@ class ControlServer(
                     intentional = true
                     break
                 }
+                // 电脑只能声明自己能播放。授权由手机页面单独授予，重复握手不能改变任何开关。
+                if (type == Protocol.TYPE_AUDIO_SUPPORT) {
+                    synchronized(peer) {
+                        if (payload.isEmpty() && peer.audioId == null) {
+                            peer.audioId = UUID.randomUUID().toString()
+                            onAudioChanged()
+                        }
+                    }
+                    continue
+                }
                 if (type != Protocol.TYPE_PING && inputSession() == null) {
                     files.reset()
-                    report("请先在手机上亮屏并解锁")
+                    report(displayStatus().reason.ifBlank { "当前画面暂时不能操作" })
                     continue
                 }
                 try {
@@ -365,6 +422,7 @@ class ControlServer(
                         Protocol.TYPE_PING -> replyPing(peer)
                         Protocol.TYPE_TAP -> handleTap(payload)
                         Protocol.TYPE_SWIPE -> handleSwipe(payload)
+                        Protocol.TYPE_POINTER -> Protocol.readPointer(payload)?.let { report(MirrorAccessibilityService.pointer(it)) }
                         Protocol.TYPE_TEXT -> handleText(payload)
                         Protocol.TYPE_KEY -> handleKey(payload)
                         Protocol.TYPE_BUTTON -> handleButton(payload)
@@ -382,8 +440,12 @@ class ControlServer(
         } catch (error: Exception) {
             if (running.get()) AppLog.info("电脑连接中断，已认证 ${sessionAuthed}，原因 ${error.javaClass.simpleName}：${error.message}")
         } finally {
+            val previous = active
             active = null
+            previous?.let(::invalidateInput)
+            if (previous?.audioId != null) onAudioChanged()
             epoch.incrementAndGet()
+            onCaptureChanged()
             try {
                 socket.close()
             } finally {

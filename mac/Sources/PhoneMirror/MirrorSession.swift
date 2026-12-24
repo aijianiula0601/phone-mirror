@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import os
 
@@ -21,14 +22,21 @@ final class MirrorSession: ObservableObject {
 
     @Published var phase = MirrorPhase.idle
     @Published var status = ""
-    @Published var frame: NSImage?
+    /** 只在主线程交给画布，窗口重开时立即补上最新一帧，避免每帧刷新整页 SwiftUI。 */
+    let frames = CurrentValueSubject<NSImage?, Never>(nil)
     @Published var canControl = true
+    @Published private(set) var supportsLiveTouch = false
+    @Published private(set) var receivingAudio = false
+    @Published private(set) var audioMuted: Bool
+    private static let muteKey = "mutePhoneAudio"
+    /** 仅在主线程关联当前画面，未显示投屏窗口时不向扬声器送音。 */
+    private var phoneAudio: PhoneAudio?
+    private var mirrorVisible = false
     @Published var notice: String?
     /** 已经通过手机验证的连接码，最近一次使用的排在最前。 */
     @Published private(set) var recentCodes: [String]
     /** 手机持续上报的锁屏、受限或只读原因。收到正常状态后才清掉。 */
     @Published private(set) var displayMessage: String?
-    private var hideFrames = false
 
     /** 记住手机屏幕亮度用的名字，界面上的滑块和这里读的是同一个。存的是 0 到 100，负数表示不管，用手机自己的亮度。 */
     static let brightnessKey = "phoneBrightness"
@@ -39,16 +47,34 @@ final class MirrorSession: ObservableObject {
     private let stateLock = NSLock()
     private var link: TcpLink?
     private var linkAuthenticated = false
+    /** 由 stateLock 保护，写网络变慢时合并同一手势的中间消息，不堆积旧坐标。 */
+    private var pendingMotion: TouchEvent?
+    private var motionSerial = 0
     private var generation = 0
     private var noticeSerial = 0
     private var sendingFiles = false
     /** 鼠标键盘的操作排队在这里发，网络卡住时不会把界面也卡住。 */
-    private let outbox = DispatchQueue(label: "app.phonemirror.mac.outbox")
+    private let outbox = DispatchQueue(label: "app.phonemirror.mac.outbox", qos: .userInitiated)
 
     /** 从 preferences 读取本机的成功连接记录。旧版只保存输入框草稿，升级时保留原输入值。 */
     init(preferences: UserDefaults = .standard) {
         self.preferences = preferences
+        audioMuted = preferences.bool(forKey: Self.muteKey)
         recentCodes = preferences.stringArray(forKey: Self.historyKey) ?? []
+    }
+
+    /** 记录投屏界面是否展示。参数 visible 为 false 时清空本地缓存，不改变手机上的授权和用户的静音选择。 */
+    func setMirrorVisible(_ visible: Bool) {
+        mirrorVisible = visible
+        phoneAudio?.setMuted(audioMuted || !visible)
+    }
+
+    /** 切换本应用的静音状态，无参数和返回值。记住用户选择，重连后也不能突然出声。 */
+    func toggleAudioMute() {
+        audioMuted.toggle()
+        preferences.set(audioMuted, forKey: Self.muteKey)
+        phoneAudio?.setMuted(audioMuted || !mirrorVisible)
+        log.info("Mac 本地投屏静音 \(self.audioMuted)")
     }
 
     /** 把本次通过手机验证的 code 移到首位。无返回值，只在主线程处理有效会话，不把连接码写进日志。 */
@@ -92,6 +118,42 @@ final class MirrorSession: ObservableObject {
     /** 点击。x、y 是画面上的比例，左上角是 0。 */
     func tap(x: CGFloat, y: CGFloat) {
         send(type: Protocol.tap, payload: Protocol.floats(Float(x), Float(y)))
+    }
+
+    /**
+     发送参数 event 描述的连续手势，无返回值。仅在手机明确支持且允许操作时调用。
+     开始、结束、取消严格按序发送。网络拥塞时只保留最新绝对位置，滚轮则累加相对位移。
+     */
+    func sendTouch(_ event: TouchEvent) {
+        guard supportsLiveTouch, phase == .connected, displayMessage == nil else { return }
+        guard event.phase == .move || event.phase == .wheel else {
+            send(type: Protocol.touch, payload: event.payload)
+            return
+        }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard linkAuthenticated, let link else { return }
+        if let previous = pendingMotion, previous.phase == event.phase {
+            pendingMotion = event
+            if event.phase == .wheel {
+                pendingMotion?.target.y = min(0.24, max(-0.24, previous.target.y + event.target.y))
+            }
+            return
+        }
+        pendingMotion = event
+        motionSerial += 1
+        let serial = motionSerial
+        outbox.async { [weak self] in
+            guard let self else { return }
+            // 不能让上次手势排队的任务取走下一次手势的中间坐标。
+            let motion = self.stateLock.withLock { () -> TouchEvent? in
+                guard self.motionSerial == serial, self.link === link else { return nil }
+                defer { self.pendingMotion = nil }
+                return self.pendingMotion
+            }
+            guard let motion, motion.phase != .wheel || motion.target.y != 0 else { return }
+            link.send(type: Protocol.touch, payload: motion.payload)
+        }
     }
 
     /** 滑动或长按。durationMs 是按住多久。 */
@@ -246,12 +308,16 @@ final class MirrorSession: ObservableObject {
         let old = link
         link = nil
         linkAuthenticated = false
+        pendingMotion = nil
         stateLock.unlock()
+        phoneAudio?.close()
+        phoneAudio = nil
+        receivingAudio = false
         old?.close(notifyPhone: notifyPhone)
-        frame = nil
+        frames.send(nil)
         notice = nil
         displayMessage = nil
-        hideFrames = false
+        supportsLiveTouch = false
         canControl = true
         return value
     }
@@ -309,6 +375,24 @@ final class MirrorSession: ObservableObject {
                 }
                 let handshakeDeadline = min(deadline ?? (clock.now + .seconds(15)), clock.now + .seconds(15))
                 try link.setReceiveTimeout(seconds: max(1, Int((handshakeDeadline - clock.now).components.seconds)))
+                // 自动重连会复用 generation，每条 TCP 连接仍要单独清理在途画面。
+                let decoder = FrameDecoder { [weak self] image in
+                    guard let self, self.isCurrent(generation) else { return }
+                    self.frames.send(NSImage(cgImage: image, size: .zero))
+                }
+                let audio = PhoneAudio(onReceiving: { [weak self, weak link] receiving in
+                    self?.update(generation) {
+                        guard let self, let link, self.stateLock.withLock({ self.link === link }) else { return }
+                        self.receivingAudio = receiving
+                    }
+                }, onError: { [weak self, weak link] in
+                    guard let self, let link, self.stateLock.withLock({ self.link === link }) else { return }
+                    self.showNotice("无法播放手机声音，请检查 Mac 的声音输出设备", generation: generation)
+                })
+                defer {
+                    audio.close()
+                    decoder.reset(paused: true)
+                }
                 // ------------ 一直收消息，直到断开 ---------------
                 while true {
                     if !authenticated, clock.now >= handshakeDeadline { throw LinkError.failed("手机未及时确认握手") }
@@ -337,6 +421,8 @@ final class MirrorSession: ObservableObject {
                         keepAlive(link)
                         log.info("------------- 已通过手机验证，开始接收画面 -------------")
                         update(generation) {
+                            self.phoneAudio = audio
+                            audio.setMuted(self.audioMuted || !self.mirrorVisible)
                             self.rememberSuccessfulCode(code)
                             self.phase = .connected
                             self.status = ""
@@ -345,7 +431,19 @@ final class MirrorSession: ObservableObject {
                             link.send(type: Protocol.brightness, payload: Data([UInt8(min(100, saved))]))
                         }
                     } else if authenticated || type == Protocol.error {
-                        try handle(type: type, payload: payload, generation: generation)
+                        try handle(type: type, payload: payload, generation: generation, decoder: decoder, audio: audio)
+                        if type == Protocol.control {
+                            // 先更新控制状态，再显示升级提示，避免被刚恢复的控制权限清掉。
+                            switch audio.negotiate(payload) {
+                            case .confirm:
+                                outbox.async { link.send(type: Protocol.audioSupport) }
+                            case .updateRequired:
+                                log.info("手机未声明仅共享播放声，跳过音频确认")
+                                showNotice("为避免共享手机麦克风，已停用声音。请更新安卓版手镜后重连。", generation: generation)
+                            case .ignore:
+                                break
+                            }
+                        }
                     }
                 }
             } catch LinkError.rejected(let message) {
@@ -370,10 +468,12 @@ final class MirrorSession: ObservableObject {
                 log.info("\(progress, privacy: .public)，原因 \(lastReason, privacy: .public)")
                 update(generation) {
                     self.phase = recovering ? .recovering : .connecting
-                    self.frame = nil
+                    self.phoneAudio = nil
+                    self.receivingAudio = false
+                    self.supportsLiveTouch = false
+                    self.frames.send(nil)
                     self.notice = nil
                     self.displayMessage = nil
-                    self.hideFrames = false
                     self.status = message
                 }
             }
@@ -394,29 +494,40 @@ final class MirrorSession: ObservableObject {
     }
 
     /**
-     处理手机发来的一条消息。
-     收到分辨率说明验证码通过了，这时才算连上。收到报错说明被拒绝，抛出 rejected。
+     处理手机消息，无返回值，收到拒绝消息时抛出 rejected。
+     参数 type 和 payload 是消息类型和载荷，generation 标识本轮会话，decoder 和 audio 只服务当前连接。
+     注意先在收包线程作废旧帧，再通知主线程清屏，避免排队中的旧帧重新出现。
      */
-    private func handle(type: UInt8, payload: Data, generation: Int) throws {
+    private func handle(type: UInt8, payload: Data, generation: Int, decoder: FrameDecoder, audio: PhoneAudio) throws {
         switch type {
+        case Protocol.audio:
+            audio.receive(payload)
         case Protocol.frame:
-            guard let image = NSImage(data: payload) else { return }
-            update(generation) { if !self.hideFrames { self.frame = image } }
+            decoder.submit(payload)
+        case Protocol.screen:
+            decoder.reset()
+            update(generation) { self.frames.send(nil) }
         case Protocol.display:
-            guard let mode = payload.first, mode <= 2 else { return }
+            guard let mode = payload.first, mode <= 2 else {
+                audio.setLive(false)
+                return
+            }
+            audio.setLive(mode == 0)
+            decoder.reset(paused: mode == 1)
             let reason = String(decoding: payload.dropFirst(), as: UTF8.self)
             let fallback = mode == 1 ? "手机已暂停共享画面" : "手机画面暂时只读"
             log.info("画面状态 \(mode)，原因 \(reason, privacy: .public)")
             update(generation) {
-                self.hideFrames = mode == 1
+                self.frames.send(nil)
                 self.displayMessage = mode == 0 ? nil : (reason.isEmpty ? fallback : reason)
-                if self.hideFrames { self.frame = nil }
             }
         case Protocol.control:
             let allowed = payload.first == 1
-            log.info("手机是否允许操作 \(allowed)")
+            let live = Protocol.supportsLiveTouch(payload)
+            log.info("手机允许操作 \(allowed)，支持连续手势 \(live)")
             update(generation) {
                 self.canControl = allowed
+                self.supportsLiveTouch = live
                 // 刚允许操作，之前那句“还不能点”的提示就不用留着了
                 if allowed { self.notice = nil }
             }
@@ -473,6 +584,8 @@ final class MirrorSession: ObservableObject {
     private func send(type: UInt8, payload: Data) {
         guard phase == .connected, displayMessage == nil else { return }
         stateLock.lock()
+        // 松手包已包含最终位置，取消时也不应继续发送之前的移动。
+        if type == Protocol.touch { pendingMotion = nil }
         let current = linkAuthenticated ? link : nil
         stateLock.unlock()
         outbox.async { current?.send(type: type, payload: payload) }
@@ -505,6 +618,7 @@ final class MirrorSession: ObservableObject {
         if current != nil {
             link = nil
             linkAuthenticated = false
+            pendingMotion = nil
         }
         stateLock.unlock()
         current?.close()

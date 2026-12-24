@@ -37,6 +37,15 @@ object Protocol {
     const val TYPE_DISCONNECT = 21
     const val TYPE_DISPLAY = 22
     const val TYPE_BUSY = 23
+    const val TYPE_POINTER = 24
+    const val TYPE_AUDIO = 25
+    const val TYPE_AUDIO_SUPPORT = 26
+    /** CONTROL 第二字节的最低位，表示支持连续拖动和按距离滚动。 */
+    const val CONTROL_POINTER = 1
+    const val CONTROL_AUDIO = 2
+    /** 声音只有应用播放声。新版电脑识别此位后才允许手机显示可用的开关。 */
+    const val CONTROL_PLAYBACK_ONLY = 4
+    const val AUDIO_PLAYBACK = 1
 
     const val KEY_BACKSPACE = 1
     const val KEY_ENTER = 2
@@ -115,6 +124,21 @@ object Protocol {
     }
 
     /**
+     * 解析参数 payload 的阶段和四个大端浮点数，格式不合法返回 null。
+     * 只有滚轮的末项允许负数。拒绝非有限值，避免无效坐标被转换为屏幕边缘的触摸。
+     */
+    fun readPointer(payload: ByteArray): PointerCommand? {
+        if (payload.size != 17) return null
+        val buffer = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN)
+        val phase = buffer.get().toInt()
+        if (phase !in PointerCommand.BEGIN..PointerCommand.WHEEL) return null
+        val command = PointerCommand(phase, buffer.float, buffer.float, buffer.float, buffer.float)
+        if (command.x1 !in 0f..1f || command.y1 !in 0f..1f || command.x2 !in 0f..1f) return null
+        val minimum = if (phase == PointerCommand.WHEEL) -1f else 0f
+        return command.takeIf { it.y2 in minimum..1f }
+    }
+
+    /**
      * 读一段 UTF-8 文字。开头是大端 uint16 字节数。
      * 超长或被截断时返回 null，避免把半截字符写进输入框。
      */
@@ -154,3 +178,17 @@ data class Swipe(
     val y2: Float,
     val durationMs: Int,
 )
+
+/**
+ * 单指输入。phase 为阶段，x1、y1 是按下位置，x2、y2 是当前绝对位置，原点在手机左上角。
+ * 滚轮使用 x1、y1 定位，y2 表示本次手指移动占屏幕高度的比例，正值向下。
+ */
+data class PointerCommand(val phase: Int, val x1: Float, val y1: Float, val x2: Float, val y2: Float) {
+    companion object {
+        const val BEGIN = 1
+        const val MOVE = 2
+        const val END = 3
+        const val CANCEL = 4
+        const val WHEEL = 5
+    }
+}

@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 用辅助功能截屏，把手机画面收成一帧帧 JPEG。
- * 功能：用户在手镜里选完共享方式后直接开始，不再弹出系统录屏选择页。
+ * 功能：锁屏导致录屏中止或永久待机重建时，按原会话的范围接续画面，不主动弹窗。
  * 注意：系统限制大约每秒 3 帧。安卓 11 以下没有这个接口。用完必须 stop。
  */
 class ScreenshotCapturer(
@@ -28,7 +28,7 @@ class ScreenshotCapturer(
     private val onFrame: (Long, ByteArray) -> Unit,
     private val onUnavailable: (Long) -> Unit,
     private val onSizeChanged: (Int, Int) -> Unit,
-) {
+) : ScreenCapturer {
     private val thread = HandlerThread("pm-shot")
     private val handler: Handler
     private val executor = Executors.newSingleThreadExecutor()
@@ -39,20 +39,18 @@ class ScreenshotCapturer(
     private var lastHeight = 0
     private var lastShotAt = 0L
     private var loggedFirstFrame = false
+    private val nextTick = Runnable { tick() }
 
     init {
         thread.start()
         handler = Handler(thread.looper)
     }
 
-    /** 当前屏幕真实宽高。 */
-    fun realSize(): Pair<Int, Int> = DisplaySize.realPixels(context)
-
     /**
      * 开始按固定间隔截屏。
      * 返回值 false 表示系统太旧，或者辅助功能还没连上。
      */
-    fun start(): Boolean {
+    override fun start(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             AppLog.info("系统低于安卓 11，不能用辅助功能截屏")
             return false
@@ -63,17 +61,17 @@ class ScreenshotCapturer(
         }
         if (!running.compareAndSet(false, true)) return true
         AppLog.info("------------- 开始截屏共享 -------------")
-        handler.post { tick() }
+        handler.post(nextTick)
         return true
     }
 
-    /** 截屏每次都读最新尺寸，这里只在尺寸变了时通知 Mac。 */
-    fun refreshSize() {
-        handler.post { notifySizeIfNeeded() }
+    /** 连接、解锁或旋转时立即检查下一次截图时间。无参数、无返回值，不打断进行中的截图。 */
+    override fun refresh() {
+        handler.post(nextTick)
     }
 
     /** 停止截屏并关掉线程。可以重复调用。 */
-    fun stop() {
+    override fun stop() {
         if (!running.compareAndSet(true, false)) {
             releaseThread()
             return
@@ -89,21 +87,19 @@ class ScreenshotCapturer(
 
     /** 到点就截一张。上一张还没回来就等下一轮。 */
     private fun tick() {
-        if (!running.get()) return
+        if (!running.get() || activeShot.get() != 0L) return
+        handler.removeCallbacks(nextTick)
         val token = captureEpoch()
-        if (token == null) {
-            handler.postDelayed({ tick() }, SHOT_INTERVAL_MS)
-            return
-        }
+        if (token == null) return
         notifySizeIfNeeded()
         val wait = (SHOT_INTERVAL_MS - (SystemClock.elapsedRealtime() - lastShotAt)).coerceAtLeast(0)
         if (wait > 0) {
-            handler.postDelayed({ tick() }, wait)
+            handler.postDelayed(nextTick, wait)
             return
         }
         val service = MirrorAccessibilityService.instance
         if (service == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            handler.postDelayed({ tick() }, SHOT_INTERVAL_MS)
+            handler.postDelayed(nextTick, SHOT_INTERVAL_MS)
             return
         }
         lastShotAt = SystemClock.elapsedRealtime()
@@ -149,7 +145,7 @@ class ScreenshotCapturer(
                         } finally {
                             screenshot.hardwareBuffer.close()
                             handler.removeCallbacks(timeout)
-                            if (running.get() && activeShot.compareAndSet(shot, 0)) handler.post { tick() }
+                            if (running.get() && activeShot.compareAndSet(shot, 0)) handler.post(nextTick)
                         }
                     }
 
@@ -158,7 +154,7 @@ class ScreenshotCapturer(
                         if (running.get() && activeShot.compareAndSet(shot, 0)) {
                             AppLog.info("系统未提供截屏，错误码 ${errorCode}")
                             onUnavailable(token)
-                            handler.postDelayed({ tick() }, SHOT_INTERVAL_MS)
+                            handler.postDelayed(nextTick, SHOT_INTERVAL_MS)
                         }
                     }
                 },
@@ -168,7 +164,7 @@ class ScreenshotCapturer(
             handler.removeCallbacks(timeout)
             if (running.get() && activeShot.compareAndSet(shot, 0)) {
                 onUnavailable(token)
-                handler.postDelayed({ tick() }, SHOT_INTERVAL_MS)
+                handler.postDelayed(nextTick, SHOT_INTERVAL_MS)
             }
         }
     }
@@ -202,7 +198,7 @@ class ScreenshotCapturer(
 
     /** 屏幕真实尺寸变了就告诉 Mac。只在截屏线程上调用。 */
     private fun notifySizeIfNeeded() {
-        val (width, height) = realSize()
+        val (width, height) = DisplaySize.realPixels(context)
         if (width == lastWidth && height == lastHeight) return
         lastWidth = width
         lastHeight = height

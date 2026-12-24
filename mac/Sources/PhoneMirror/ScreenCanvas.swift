@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /**
@@ -9,10 +10,16 @@ import SwiftUI
  注意：NSView 的原点在左下角，手机原点在左上角，这里把 Y 反过来。
  */
 final class ScreenCanvasView: NSView {
+    /** 与画布同寿命，销毁窗口时取消订阅。 */
+    var imageUpdates: AnyCancellable?
     var image: NSImage? {
         didSet {
             needsDisplay = true
-            fitWindow()
+            if image == nil || image?.size != oldValue?.size {
+                cancelPointer()
+                window?.invalidateCursorRects(for: self)
+            }
+            if image != nil && (image?.size != oldValue?.size || fittedAspect == 0) { fitWindow() }
         }
     }
     var onTap: ((CGFloat, CGFloat) -> Void)?
@@ -23,10 +30,21 @@ final class ScreenCanvasView: NSView {
     var onKey: ((UInt8, UInt8) -> Void)?
     var onFiles: (([URL]) -> Void)?
 
-    private var downPoint: NSPoint?
-    private var downNorm: (CGFloat, CGFloat)?
-    private var downAt = Date()
-    private var lastScroll = Date.distantPast
+    var onTouch: ((TouchEvent) -> Void)? {
+        willSet {
+            if (newValue == nil) != (onTouch == nil) { cancelPointer() }
+        }
+        didSet {
+            if (oldValue == nil) != (onTouch == nil) { window?.invalidateCursorRects(for: self) }
+        }
+    }
+    var drag: CanvasDrag?
+    var dragKeepAlive: DispatchSourceTimer?
+    var pendingMotion: TouchEvent?
+    var motionTimer: DispatchWorkItem?
+    var wheel = WheelMotion()
+    var wheelTimer: DispatchWorkItem?
+    private var focusChanges: AnyCancellable?
     private var fittedAspect: CGFloat = 0
 
     /** 输入法里还没选定的拼音。选定之后才发给手机，这里只负责显示。 */
@@ -80,9 +98,15 @@ final class ScreenCanvasView: NSView {
     /** 一连上就让键盘对着手机画面，不用先点一下。同时登记好可以接收拖进来的文件。 */
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        cancelPointer()
+        focusChanges = nil
+        guard let window else { return }
+        focusChanges = NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification, object: window)
+            .sink { [weak self] _ in self?.cancelPointer() }
         registerForDraggedTypes([.fileURL])
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.fitWindow()
             self.window?.makeFirstResponder(self)
         }
     }
@@ -96,61 +120,6 @@ final class ScreenCanvasView: NSView {
         image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
         drawMarked()
         drawDropHint(rect)
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        window?.makeFirstResponder(self)
-        let point = convert(event.locationInWindow, from: nil)
-        guard let norm = normalized(point), fittedRect(image?.size ?? .zero).contains(point) else { return }
-        downPoint = point
-        downNorm = norm
-        downAt = Date()
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        guard let start = downNorm, let startPoint = downPoint else { return }
-        downPoint = nil
-        downNorm = nil
-        let end = normalized(point) ?? start
-        let moved = hypot(point.x - startPoint.x, point.y - startPoint.y)
-        let held = Date().timeIntervalSince(downAt)
-        if moved < 6 {
-            if held > 0.45 {
-                onSwipe?(start.0, start.1, start.0, start.1, 650)
-            } else {
-                onTap?(start.0, start.1)
-            }
-            return
-        }
-        let distance = hypot(end.0 - start.0, end.1 - start.1)
-        let duration = UInt16(max(120, min(700, Int(distance * 900))))
-        onSwipe?(start.0, start.1, end.0, end.1, duration)
-    }
-
-    override func rightMouseDown(with event: NSEvent) {
-        window?.makeFirstResponder(self)
-        onBack?()
-    }
-
-    override func otherMouseDown(with event: NSEvent) {
-        window?.makeFirstResponder(self)
-        onHome?()
-    }
-
-    /**
-     滚轮滚动页面。
-     往下滚是看下面的内容，对应手机上手指往上滑。180 毫秒内的连续滚动合成一次。
-     */
-    override func scrollWheel(with event: NSEvent) {
-        guard image != nil else { return }
-        if abs(event.scrollingDeltaY) < 0.5 { return }
-        if Date().timeIntervalSince(lastScroll) < 0.18 { return }
-        lastScroll = Date()
-        let fingerMovesUp = event.scrollingDeltaY < 0
-        let y1: CGFloat = fingerMovesUp ? 0.72 : 0.28
-        let y2: CGFloat = fingerMovesUp ? 0.28 : 0.72
-        onSwipe?(0.5, y1, 0.5, y2, 220)
     }
 
     /**
@@ -212,6 +181,7 @@ final class ScreenCanvasView: NSView {
         var name = String(NSStringFromSelector(selector).dropLast())
         switch name {
         case "cancelOperation":
+            cancelPointer()
             onBack?()
         case "insertNewlineIgnoringFieldEditor", "insertLineBreak":
             onText?("\n")
@@ -247,7 +217,8 @@ final class ScreenCanvasView: NSView {
         // 左上角尽量不动，但不能跑到屏幕外面
         frame.origin.x = max(visible.minX, min(frame.origin.x, visible.maxX - frame.width))
         frame.origin.y = max(visible.minY, window.frame.maxY - frame.height)
-        window.setFrame(frame, display: true, animate: true)
+        // 横竖屏切换时立即适配新坐标，避免窗口缩放动画阻塞输入。
+        window.setFrame(frame, display: true, animate: false)
     }
 
     /** 画面在视图里真实画出来的矩形，上下或左右会留空。 */
@@ -258,27 +229,14 @@ final class ScreenCanvasView: NSView {
         let height = imageSize.height * scale
         return NSRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
     }
-
-    /**
-     把视图坐标换成 0 到 1。
-     点在画面外时会夹到边缘，这样从画面里拖出去仍然算一次滑动。
-     还没有画面时返回 nil。
-     */
-    private func normalized(_ point: NSPoint) -> (CGFloat, CGFloat)? {
-        guard let image else { return nil }
-        let rect = fittedRect(image.size)
-        if rect.width <= 1 || rect.height <= 1 { return nil }
-        let x = min(1, max(0, (point.x - rect.minX) / rect.width))
-        let y = min(1, max(0, 1 - (point.y - rect.minY) / rect.height))
-        return (x, y)
-    }
 }
 
 /**
- SwiftUI 包装。回调每次刷新都重新装上，避免点下去还是旧的会话。
+ SwiftUI 包装。画面直接交给 AppKit 重绘，状态和操作回调仍由 SwiftUI 更新。
  */
 struct ScreenCanvas: NSViewRepresentable {
-    var image: NSImage?
+    let frames: CurrentValueSubject<NSImage?, Never>
+    var onTouch: ((TouchEvent) -> Void)?
     var onTap: (CGFloat, CGFloat) -> Void
     var onSwipe: (CGFloat, CGFloat, CGFloat, CGFloat, UInt16) -> Void
     var onBack: () -> Void
@@ -287,19 +245,22 @@ struct ScreenCanvas: NSViewRepresentable {
     var onKey: (UInt8, UInt8) -> Void
     var onFiles: ([URL]) -> Void
 
+    /** 创建并返回画布。参数 context 由 SwiftUI 提供，画面订阅只建一次，弱引用避免持有已关窗口。 */
     func makeNSView(context: Context) -> ScreenCanvasView {
         let view = ScreenCanvasView()
         apply(view)
+        view.imageUpdates = frames.sink { [weak view] in view?.image = $0 }
         return view
     }
 
+    /** 给现有 view 更新操作回调，无返回值。参数 context 由 SwiftUI 提供，状态变化不重绘画面。 */
     func updateNSView(_ view: ScreenCanvasView, context: Context) {
         apply(view)
-        view.image = image
     }
 
     /** 把当前回调装到视图上。参数 view 是正在显示画面的那个 NSView。 */
     private func apply(_ view: ScreenCanvasView) {
+        view.onTouch = onTouch
         view.onTap = onTap
         view.onSwipe = onSwipe
         view.onBack = onBack

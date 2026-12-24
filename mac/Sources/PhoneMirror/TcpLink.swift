@@ -116,15 +116,13 @@ final class TcpLink {
      */
     func receive() throws -> (UInt8, Data) {
         guard isOpen else { throw closedReason() }
-        let header = try readExact(4)
-        let size = Int(readU32(header))
+        // 长度和类型一起读，随后把 JPEG 直接收到目标缓冲，避免逐帧再复制整张图。
+        let header = try readExact(5)
+        let size = header.withUnsafeBytes { Int($0.loadUnaligned(as: UInt32.self).bigEndian) }
         if size < 1 || size > Protocol.maxBytes {
             throw LinkError.failed("手机发来的数据长度不对")
         }
-        let body = try readExact(size)
-        let type = body[body.startIndex]
-        let payload = body.subdata(in: (body.startIndex + 1)..<body.endIndex)
-        return (type, payload)
+        return (header[4], try readExact(size - 1))
     }
 
     /**
@@ -198,11 +196,5 @@ final class TcpLink {
         lock.lock()
         defer { lock.unlock() }
         return .failed(writeFailure ?? "TCP 连接已关闭")
-    }
-
-    /** 读 4 字节大端整数。调用方要保证 data 至少 4 字节。 */
-    private func readU32(_ data: Data) -> UInt32 {
-        let bytes = [UInt8](data)
-        return (UInt32(bytes[0]) << 24) | (UInt32(bytes[1]) << 16) | (UInt32(bytes[2]) << 8) | UInt32(bytes[3])
     }
 }

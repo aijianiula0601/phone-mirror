@@ -3,6 +3,8 @@ package com.phonemirror.app.ui
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -39,7 +41,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var accessibilityText: TextView
     private lateinit var guideGroup: View
     private lateinit var toggleButton: MaterialButton
+    private lateinit var shareHint: TextView
+    private lateinit var restoreFramesButton: MaterialButton
     private lateinit var reconnectButton: MaterialButton
+    private lateinit var audioControls: AudioControls
     private var reconnectDialog: AlertDialog? = null
     private var shareModeDialog: AlertDialog? = null
     private val reconnectTick = Runnable { renderReconnectButton() }
@@ -47,6 +52,30 @@ class MainActivity : AppCompatActivity() {
 
     /** 首次从设置开启永久待机时，等用户选完共享范围才保存该选项。 */
     private var pendingPermanent = false
+    private var pendingRecoveryId: String? = null
+
+    /** 首次确认才能启动共享。接续期间取消确认不改变连接，过期的授权结果不允许另开会话。 */
+    private val projectionLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val recoveryId = pendingRecoveryId
+        pendingRecoveryId = null
+        val data = result.data
+        if (result.resultCode != RESULT_OK || data == null) {
+            pendingPermanent = false
+            if (recoveryId == null) MirrorState.lastError = "已取消录屏，投屏未开始"
+            render()
+            return@registerForActivityResult
+        }
+        if (!ensureAccessibility()) return@registerForActivityResult
+        if (recoveryId == null) {
+            startSharing(data)
+        } else if (MirrorState.running && MirrorState.recoveryId == recoveryId) {
+            startService(Intent(this, MirrorService::class.java).apply {
+                action = MirrorService.ACTION_RESTORE_FRAMES
+                putExtra(MirrorService.EXTRA_RECOVERY_ID, recoveryId)
+                putExtra(MirrorService.EXTRA_PROJECTION, data)
+            })
+        }
+    }
 
     private val pickLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -59,7 +88,7 @@ class MainActivity : AppCompatActivity() {
             return@registerForActivityResult
         }
         ShareSession.chooseApps(packages)
-        startSharing()
+        requestProjection()
     }
 
     private val notificationLauncher = registerForActivityResult(
@@ -71,12 +100,18 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        audioControls = AudioControls(this, savedInstanceState)
         errorText = findViewById(R.id.errorText)
         codeText = findViewById(R.id.codeText)
         ipText = findViewById(R.id.ipText)
         accessibilityText = findViewById(R.id.accessibilityText)
         guideGroup = findViewById(R.id.guideGroup)
         toggleButton = findViewById(R.id.toggleButton)
+        shareHint = findViewById(R.id.shareHint)
+        restoreFramesButton = findViewById(R.id.restoreFramesButton)
+        restoreFramesButton.setOnClickListener {
+            MirrorState.recoveryId?.let { requestProjection(it) }
+        }
         reconnectButton = findViewById(R.id.reconnectButton)
         toggleButton.setOnClickListener {
             if (MirrorState.running) stopMirror() else startMirror()
@@ -89,6 +124,7 @@ class MainActivity : AppCompatActivity() {
             openAppInfo()
         }
         pendingPermanent = savedInstanceState?.getBoolean(STATE_PENDING_PERMANENT) == true
+        pendingRecoveryId = savedInstanceState?.getString(STATE_RECOVERY_ID)
         if (savedInstanceState?.getBoolean(STATE_SHARE_MODE_DIALOG) == true) chooseShareMode()
         if (savedInstanceState?.getBoolean(STATE_RECONNECT_DIALOG) == true) chooseReconnectDuration()
         autoStartIfAsked(intent)
@@ -99,7 +135,9 @@ class MainActivity : AppCompatActivity() {
         autoStartIfAsked(intent)
     }
 
+    /** 首页可见期间禁止从电脑操作手机设置。无参数和返回值，权限对话框短暂遮挡时仍保留保护。 */
     override fun onStart() {
+        MirrorAccessibilityService.phoneSettingsVisible = true
         super.onStart()
         stopListen = MirrorState.listen { render() }
         PermanentStandby.restore(this)
@@ -111,11 +149,13 @@ class MainActivity : AppCompatActivity() {
         render()
     }
 
+    /** 首页完全不可见后恢复电脑操作。无参数和返回值，暂停时仍可能有录音权限弹窗。 */
     override fun onStop() {
         stopListen?.invoke()
         stopListen = null
         reconnectButton.removeCallbacks(reconnectTick)
         super.onStop()
+        MirrorAccessibilityService.phoneSettingsVisible = false
     }
 
     /** 把当前选择步骤写入 outState。无返回值；旋转或进程重建后仍须由用户确认共享范围。 */
@@ -124,6 +164,8 @@ class MainActivity : AppCompatActivity() {
         outState.putBoolean(STATE_RECONNECT_DIALOG, reconnectDialog?.isShowing == true)
         outState.putBoolean(STATE_SHARE_MODE_DIALOG, shareModeDialog?.isShowing == true)
         outState.putBoolean(STATE_PENDING_PERMANENT, pendingPermanent)
+        outState.putString(STATE_RECOVERY_ID, pendingRecoveryId)
+        audioControls.savePending(outState)
     }
 
     /** 释放绑定到当前页面窗口的设置弹窗。无参数、无返回值，页面重建后使用新窗口。 */
@@ -143,7 +185,7 @@ class MainActivity : AppCompatActivity() {
         if (!MirrorState.running) startMirror()
     }
 
-    /** 申请通知权限并选择共享范围。enablePermanent 表示正在从设置开启永久待机，可离线准备。无返回值。 */
+    /** 申请通知权限并选择共享范围。enablePermanent 表示首次开启永久待机，无返回值，取消时保留原时限。 */
     private fun startMirror(enablePermanent: Boolean = false) {
         pendingPermanent = enablePermanent
         if (!enablePermanent && ReconnectSettings.minutes(this) != ReconnectSettings.PERMANENT && NetAddresses.preferredIpv4() == null) {
@@ -176,7 +218,7 @@ class MainActivity : AppCompatActivity() {
                         pickLauncher.launch(Intent(this, AppPickActivity::class.java))
                     } else {
                         ShareSession.chooseAll()
-                        startSharing()
+                        requestProjection()
                     }
                 }
             }
@@ -195,8 +237,36 @@ class MainActivity : AppCompatActivity() {
         return false
     }
 
-    /** 按刚才选好的方式直接开始投屏。不再弹出系统的录屏选择页。 */
-    private fun startSharing() {
+    /**
+     * 请求一次系统录屏授权。recoveryId 仅用于恢复原会话的高帧率，为空时表示首次开始。无返回值。
+     * 手势坐标以整个屏幕为准，Android 14 起要求采集主屏；指定应用仍由手镜按名单遮挡。
+     */
+    private fun requestProjection(recoveryId: String? = null) {
+        pendingRecoveryId = recoveryId
+        val manager = getSystemService(MediaProjectionManager::class.java)
+        try {
+            val request = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+            } else {
+                manager.createScreenCaptureIntent()
+            }
+            projectionLauncher.launch(request)
+        } catch (error: RuntimeException) {
+            AppLog.error("请求系统录屏失败", error)
+            pendingRecoveryId = null
+            pendingPermanent = false
+            MirrorState.lastError = "无法申请系统录屏，请稍后重试"
+            render()
+        }
+    }
+
+    /** 启动已选择范围的投屏。参数 projection 是一次性授权。无返回值，不保存录屏凭据。 */
+    private fun startSharing(projection: Intent) {
+        if (!ShareSession.shareAll && ShareSession.packages.isEmpty()) {
+            MirrorState.lastError = "请重新选择共享范围"
+            render()
+            return
+        }
         if (pendingPermanent) {
             ReconnectSettings.setMinutes(this, ReconnectSettings.PERMANENT)
             pendingPermanent = false
@@ -204,6 +274,7 @@ class MainActivity : AppCompatActivity() {
         val serviceIntent = Intent(this, MirrorService::class.java).apply {
             putStringArrayListExtra(MirrorService.EXTRA_PACKAGES, ShareSession.packages)
             putExtra(MirrorService.EXTRA_SHARE_ALL, ShareSession.shareAll)
+            putExtra(MirrorService.EXTRA_PROJECTION, projection)
         }
         ContextCompat.startForegroundService(this, serviceIntent)
         AppLog.info("------------- 已按所选方式开始共享 -------------")
@@ -266,14 +337,18 @@ class MainActivity : AppCompatActivity() {
     /** 按当前状态刷新验证码、IP、两步的说明和按钮。 */
     private fun render() {
         renderReconnectButton()
+        audioControls.render()
         val error = MirrorState.lastError
         errorText.text = error
         errorText.visibility = if (error.isBlank()) View.GONE else View.VISIBLE
         val allowed = MirrorAccessibilityService.isEnabled(this)
-        accessibilityText.text = if (allowed) "已打开，电脑可以操作这台手机" else "还没打开，现在电脑只能看，不能点"
+        accessibilityText.text = if (allowed) "已打开，电脑可以操作这台手机" else "请先打开，才能开始投屏"
         accessibilityText.setTextColor(getColor(if (allowed) R.color.ok else R.color.warning))
         guideGroup.visibility = if (allowed) View.GONE else View.VISIBLE
         codeText.text = formatCode(CodeStore.code(this))
+        val recovering = MirrorState.running && MirrorState.recoveryId != null
+        shareHint.setText(if (recovering) R.string.recovery_hint else R.string.step2_hint)
+        restoreFramesButton.visibility = if (recovering) View.VISIBLE else View.GONE
         if (!MirrorState.running) {
             val ip = NetAddresses.preferredIpv4()
             ipText.text = if (ip == null) "还没连上 Wi-Fi" else "本机 IP $ip"
@@ -313,5 +388,6 @@ class MainActivity : AppCompatActivity() {
         private const val STATE_RECONNECT_DIALOG = "reconnectDialog"
         private const val STATE_SHARE_MODE_DIALOG = "shareModeDialog"
         private const val STATE_PENDING_PERMANENT = "pendingPermanent"
+        private const val STATE_RECOVERY_ID = "recoveryId"
     }
 }

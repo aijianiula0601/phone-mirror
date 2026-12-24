@@ -81,12 +81,13 @@ object ScreenBrightness {
 
     /**
      * 写成手动亮度。
-     * 参数 level 是 0 到 100。保留 2% 的最低亮度，避免恢复 Mac 上次保存的 0% 时让手机灭屏。
+     * 参数 context 用于写入系统设置，level 是 0 到 100，无返回值。
+     * 滑块最左端写入系统最低有效值 1，避免部分手机把 0 当成关屏并结束录屏。
      */
     private fun write(context: Context, level: Int) {
         val resolver = context.contentResolver
         maxValue = maxValue.coerceAtLeast(Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, 1))
-        val value = (maxValue * level.coerceIn(2, 100) / 100).coerceAtLeast(1)
+        val value = (maxValue * level / 100).coerceAtLeast(1)
         Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
         Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, value)
         AppLog.info("------------- 屏幕亮度定在 ${level}%，系统值 ${value} -------------")

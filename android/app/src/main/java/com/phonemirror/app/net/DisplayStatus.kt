@@ -12,6 +12,7 @@ enum class DisplayStatus(val mode: Int, val reason: String) {
     APP_LOCK(1, "锁屏界面不在本次共享应用范围内"),
     PRIVATE_APP(1, "当前应用受保护或未加入共享"),
     PASSWORD(1, "手机正在输入密码"),
+    INSTALL(2, "安装和更新应用只能在手机上操作，退出后恢复电脑控制"),
     NO_ACCESS(1, "请在手机上打开「允许电脑操作」"),
     CAPTURE_FAILED(1, "系统暂未提供可共享画面，正在等待恢复"),
     READ_ONLY_LOCK(2, "手机已锁屏，仅显示系统允许共享的画面"),

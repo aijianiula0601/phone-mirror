@@ -141,6 +141,7 @@
                 android:textStyle="bold" />
 
             <TextView
+                android:id="@+id/shareHint"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
@@ -155,6 +156,15 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
                 android:text="@string/start" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/restoreFramesButton"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="@string/restore_frames"
+                android:visibility="gone" />
 
             <TextView
                 android:id="@+id/errorText"
@@ -173,6 +183,56 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp" />
 
+        </LinearLayout>
+
+        <!-- 声音由本机用户按本次连接选择，开关状态只取自投屏服务。 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:background="@drawable/card"
+            android:orientation="vertical"
+            android:padding="18dp">
+
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/audioSwitch"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:enabled="false"
+                android:filterTouchesWhenObscured="true"
+                android:minHeight="48dp"
+                android:saveEnabled="false"
+                android:text="@string/audio_title"
+                android:textSize="17sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/audioHint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:lineSpacingExtra="4dp"
+                android:text="@string/audio_wait"
+                android:textColor="@color/muted"
+                android:textSize="14sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:lineSpacingExtra="4dp"
+                android:text="@string/audio_privacy"
+                android:textColor="@color/muted"
+                android:textSize="14sp" />
+
+            <TextView
+                android:id="@+id/audioError"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:accessibilityLiveRegion="polite"
+                android:textColor="@color/warning"
+                android:textSize="14sp"
+                android:visibility="gone" />
         </LinearLayout>
 
         <TextView

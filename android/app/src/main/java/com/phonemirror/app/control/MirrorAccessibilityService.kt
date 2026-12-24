@@ -23,8 +23,10 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import androidx.annotation.RequiresApi
 import com.phonemirror.app.capture.DisplaySize
+import com.phonemirror.app.net.PointerCommand
 import com.phonemirror.app.net.Protocol
 import com.phonemirror.app.privacy.BankGuard
+import com.phonemirror.app.privacy.InstallGuard
 import com.phonemirror.app.util.AppLog
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -40,6 +42,10 @@ class MirrorAccessibilityService : AccessibilityService() {
     @Volatile
     private var alive = false
     private var brightnessView: View? = null
+    internal val installGuard = InstallGuard(this)
+    private val pointerController = PointerController(this) { token ->
+        alive && inputSession?.invoke() === token && !BankGuard.blocked()
+    }
     /** 仅记系统标记的密码输入焦点，不读取密码文本。给截图、键盘和手势共用。 */
     @Volatile var passwordFocused = false
         private set
@@ -50,11 +56,14 @@ class MirrorAccessibilityService : AccessibilityService() {
         instance = this
         AppLog.info("------------- 辅助功能已连接 -------------")
         BankGuard.prepare(this)
+        watchInstallations()
         onAvailabilityChanged?.invoke()
     }
 
     override fun onDestroy() {
         alive = false
+        installGuard.clear()
+        pointerController.cancel()
         applyOverlayBrightness(null)
         if (instance === this) instance = null
         AppLog.info("------------- 辅助功能已断开 -------------")
@@ -65,7 +74,7 @@ class MirrorAccessibilityService : AccessibilityService() {
     /**
      * 用一个看不见的小窗口改这块屏幕的亮度。三星要靠这个，只改系统设置屏幕往往不变。
      * 参数 level 是 0 到 100。null 表示撤掉小窗口，亮度交还给系统。只在主线程调用。
-     * 注意：0% 也要留一点亮度。写成 0 时，三星会直接关屏，Mac 一连上就会断开。荣耀不能走这条路，外面会拦住。
+     * 注意：最暗使用 1/255，三星收到 0 会关屏。荣耀、华为由调用方跳过窗口亮度设置。
      */
     private fun applyOverlayBrightness(level: Int?) {
         if (level != null && (!alive || instance !== this)) return
@@ -89,8 +98,8 @@ class MirrorAccessibilityService : AccessibilityService() {
                     WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
                 PixelFormat.TRANSLUCENT,
             ).apply { gravity = Gravity.TOP or Gravity.START }
-            // 0% 也留 0.02，看起来接近黑屏。BRIGHTNESS_OVERRIDE_OFF 就是 0，三星会关屏
-            params.screenBrightness = level.coerceIn(2, 100) / 100f
+            // 只调整手机背光，不叠加会一起传到电脑的黑色遮罩。
+            params.screenBrightness = (level / 100f).coerceIn(1f / 255f, 1f)
             if (current == null) {
                 val view = View(this)
                 manager.addView(view, params)
@@ -114,8 +123,16 @@ class MirrorAccessibilityService : AccessibilityService() {
         }
     }
 
+    /** 仅在投屏期间监听安装窗口。无参数、无返回值，辅助服务重连后也要先检查已有窗口。 */
+    private fun watchInstallations() {
+        installGuard.clear()
+        val refresh = onWindowChanged ?: return
+        installGuard.onChanged = refresh
+        installGuard.prepare()
+    }
+
     /**
-     * 窗口切换时记下当前前台应用，银行相关应用在前面就挡住投屏。
+     * 窗口切换时核对当前应用、密码和安装界面。安装窗口只读，银行和未共享应用继续遮挡。
      * 参数 event 是系统送来的辅助功能事件。空事件忽略。
      */
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -129,12 +146,16 @@ class MirrorAccessibilityService : AccessibilityService() {
             AppLog.error("无法确认输入焦点的隐私状态", error)
             true
         }
+        if (onWindowChanged != null && (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || type == AccessibilityEvent.TYPE_WINDOWS_CHANGED)) {
+            installGuard.refresh(event)
+        }
         BankGuard.onForeground(event.packageName?.toString())
         BankGuard.syncFromAccessibility()
         onWindowChanged?.invoke()
     }
 
-    override fun onInterrupt() = Unit
+    /** 系统要求中断时结束原触点。无参数和返回值，避免继续发送移动。 */
+    override fun onInterrupt() = pointerController.cancel()
 
     /**
      * 在主线程执行一段操作，最多等 800 毫秒。
@@ -147,7 +168,8 @@ class MirrorAccessibilityService : AccessibilityService() {
         val latch = CountDownLatch(1)
         mainHandler.post {
             try {
-                box.set(if (inputSession?.invoke() === token && !BankGuard.blocked()) block() else "当前画面不能操作")
+                val allowed = !phoneSettingsVisible && installGuard.allowsInput() && inputSession?.invoke() === token && !BankGuard.blocked()
+                box.set(if (allowed) block() else "当前画面不能操作")
             } catch (error: Exception) {
                 AppLog.error("执行手机操作失败", error)
                 box.set("这次操作失败了")
@@ -159,11 +181,11 @@ class MirrorAccessibilityService : AccessibilityService() {
         return box.get()
     }
 
-    /** 点击。坐标是 0 到 1，左上角为原点。系统要求路径不能是一个点，所以向右移 1 像素。 */
+    /** 点击。参数是以左上角为原点的比例坐标。无返回值，短按只持续 20 毫秒，避免额外等待抬手。 */
     private fun performTap(xNorm: Float, yNorm: Float) {
         if (!alive) return
         val (x, y) = toPixel(xNorm, yNorm)
-        dispatchPath(x, y, x + 1f, y, 40)
+        dispatchPath(x, y, x + 1f, y, 20)
     }
 
     /** 滑动或长按。起点终点几乎重合时当成按住。durationMs 是按住的毫秒数。 */
@@ -185,6 +207,7 @@ class MirrorAccessibilityService : AccessibilityService() {
 
     /** 发出一条手势。失败只记日志，不打断投屏。 */
     private fun dispatchPath(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
+        pointerController.reset()
         val path = Path().apply {
             moveTo(x1, y1)
             lineTo(x2, y2)
@@ -425,13 +448,40 @@ class MirrorAccessibilityService : AccessibilityService() {
 
         /** 投屏服务提供的实时检查。延迟到主线程的输入执行前还要确认手机仍已解锁、连接仍获授权。 */
         @Volatile var onWindowChanged: (() -> Unit)? = null
+            set(value) {
+                field = value
+                instance?.watchInstallations()
+            }
         @Volatile var inputSession: (() -> Any?)? = null
+        /** 手机设置页和它弹出的权限对话框只能在本机操作，远程键盘和手势不能给自己授权。 */
+        @Volatile var phoneSettingsVisible = false
+            set(value) {
+                field = value
+                if (value) instance?.pointerController?.cancel()
+            }
 
-        /** 延迟执行参数 action 指定的手势。返回拒绝提示或 null；新电脑接入后，旧连接的手势直接丢弃。 */
-        private fun postInput(action: () -> Unit): String? {
+        /** 在主线程复核输入。systemButton 表示系统导航，pointer 交给触点控制器在按下前检查，action 不跨连接执行。返回拒绝提示或 null。 */
+        private fun postInput(systemButton: Boolean = false, pointer: Boolean = false, action: (Any) -> Unit): String? {
+            if (!systemButton && phoneSettingsVisible) return "请在手机上操作手镜设置"
             val token = inputSession?.invoke() ?: return "当前连接已结束或需要解锁"
-            mainHandler.post { if (inputSession?.invoke() === token && !BankGuard.blocked()) action() }
+            mainHandler.post {
+                if (!pointer && instance?.installGuard?.allowsInput() != true) return@post
+                if ((systemButton || !phoneSettingsVisible) && inputSession?.invoke() === token && !BankGuard.blocked()) action(token)
+            }
             return null
+        }
+
+        /** 将 command 交给主线程的手势控制器，返回错误提示或 null。每条输入都要重新核对画面权限。 */
+        fun pointer(command: PointerCommand): String? {
+            val service = instance ?: return DISABLED
+            val receivedAt = SystemClock.uptimeMillis()
+            return postInput(pointer = true) { token -> service.pointerController.accept(command, token, receivedAt) }
+        }
+
+        /** 释放 token 对应的触点。无返回值，在主线程处理，过期回调不影响后来连接的电脑。 */
+        fun cancelPointer(token: Any) {
+            val service = instance ?: return
+            mainHandler.post { service.pointerController.cancel(token) }
         }
 
         /** 辅助功能被打开或关掉时通知投屏服务。只在投屏过程中有人听。 */
@@ -488,7 +538,7 @@ class MirrorAccessibilityService : AccessibilityService() {
             val service = instance ?: return DISABLED
             return service.runOnMain {
                 val channel = service.typingChannel()
-                if (channel != null) {
+                if (channel != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     channel.commitText(text, 1, null)
                     return@runOnMain null
                 }
@@ -542,14 +592,15 @@ class MirrorAccessibilityService : AccessibilityService() {
             return instance?.rootInActiveWindow?.packageName?.toString()
         }
 
-        /** 返回、主页、最近任务或锁屏。code 来自 BUTTON 常量；系统锁屏后仍保留电脑连接，返回错误提示或 null。 */
+        /** 返回、主页、最近任务或锁屏。code 来自 BUTTON 常量，返回错误提示或 null，锁屏后由服务处理重连。 */
         fun button(code: Int): String? {
             if (BankGuard.blocked()) return BankGuard.refuseMessage()
             val service = instance ?: return DISABLED
             if (code == Protocol.BUTTON_LOCK && Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
                 return "这台手机的系统太旧，不能从电脑锁屏"
             }
-            return postInput {
+            return postInput(systemButton = true) {
+                service.pointerController.cancel()
                 when (code) {
                     Protocol.BUTTON_BACK -> service.performGlobalAction(GLOBAL_ACTION_BACK)
                     Protocol.BUTTON_HOME -> service.performGlobalAction(GLOBAL_ACTION_HOME)

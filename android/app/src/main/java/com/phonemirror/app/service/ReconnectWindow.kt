@@ -4,7 +4,7 @@ import java.util.UUID
 
 /**
  * 管理一次手机手动开始的授权。参数 now 返回单调时钟毫秒数，票据和时限都只存在内存。
- * 电脑主动离开可按设置重新配对。意外丢线保留原票据，选了永久也允许凭验证码重新配对。
+ * 锁屏或电脑主动离开后按设置重新配对。意外丢线保留原票据，选了永久也允许凭验证码重新配对。
  */
 internal class ReconnectWindow(private val now: () -> Long) {
     private var minutes = 0
@@ -68,15 +68,33 @@ internal class ReconnectWindow(private val now: () -> Long) {
         return true
     }
 
-    /** 电脑连接确实结束时进入等待。reason 是停止提示；intentional 只在电脑发送主动断开帧时为 true。 */
-    @Synchronized fun waitForReconnect(reason: String, intentional: Boolean) {
-        if (!available() || !connected) return
-        connected = false
-        recovering = !intentional
-        if (recovering) {
-            deadline = 0
-            return
+    /** 电脑断开后进入等待。reason 是停止提示，intentional 表示主动离开。锁屏已处理过则返回 false。 */
+    @Synchronized fun waitForReconnect(reason: String, intentional: Boolean): Boolean {
+        if (!available() || !connected) return false
+        if (intentional) {
+            waitForPairing(reason)
+        } else {
+            connected = false
+            recovering = true
         }
+        return true
+    }
+
+    /**
+     * 锁屏时结束当前连接或网络恢复，返回是否开始处理本次断开。无参数。
+     * 等待首次连接和已经开始的倒计时保持原样，重复广播与迟到的断线回调不能延长授权。
+     */
+    @Synchronized fun onScreenLocked(): Boolean {
+        if (!available() || (!connected && !recovering)) return false
+        waitForPairing("手机已锁屏，请解锁后重新开始投屏")
+        return true
+    }
+
+    /** 撤销旧票据并按设置等待新配对。参数 reason 仅在关闭重连时使用，无返回值，调用方持有会话锁。 */
+    private fun waitForPairing(reason: String) {
+        connected = false
+        recovering = false
+        candidate = null
         ticket = null
         if (minutes == 0) {
             stop(reason)

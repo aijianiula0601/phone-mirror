@@ -40,6 +40,20 @@ enum Protocol {
     static let display: UInt8 = 22
     /** 手机正服务另一条连接，文字载荷说明原因。 */
     static let busy: UInt8 = 23
+    /** 连续拖动和滚轮。手机通过 control 第二字节最低位声明支持。 */
+    static let touch: UInt8 = 24
+    /** 手机播放声首字节必须为 1，随后为 24 kHz 单声道 PCM16LE。只有首字节时立即停播。 */
+    static let audio: UInt8 = 25
+    static let playbackSource: UInt8 = 1
+    /** 仅在 control 同时声明音频和仅共享播放声时回复空包。 */
+    static let audioSupport: UInt8 = 26
+    static let audioFlag: UInt8 = 0x02
+    static let playbackOnlyFlag: UInt8 = 0x04
+
+    /** 从控制状态 payload 判断能否连续操作，返回布尔值。旧手机只有一个字节，沿用单次滑动。 */
+    static func supportsLiveTouch(_ payload: Data) -> Bool {
+        payload.first == 1 && (payload.dropFirst().first ?? 0) & 1 != 0
+    }
 
     static let keyBackspace: UInt8 = 1
     static let keyEnter: UInt8 = 2
@@ -128,6 +142,26 @@ enum Protocol {
         var total = size.bigEndian
         withUnsafeBytes(of: &total) { out.append(contentsOf: $0) }
         return out
+    }
+}
+
+/**
+ 一次连续触摸事件。phase 表示阶段，start 和 target 是以手机左上角为原点的比例坐标。
+ 滚轮的 start 表示落点，target.x 固定为 0，target.y 为手指向下的有符号位移比例。
+ */
+struct TouchEvent: Equatable {
+    /** 与手机端共用的手势阶段编号。开始和结束都带最新位置，即使中间采样被合并也能正确落点。 */
+    enum Phase: UInt8 {
+        case begin = 1, move = 2, end = 3, cancel = 4, wheel = 5
+    }
+
+    let phase: Phase
+    let start: CGPoint
+    var target: CGPoint
+
+    /** 编码成固定 17 字节载荷，首字节是阶段，随后为四个大端浮点数。 */
+    var payload: Data {
+        Data([phase.rawValue]) + Protocol.floats(Float(start.x), Float(start.y), Float(target.x), Float(target.y))
     }
 }
 
